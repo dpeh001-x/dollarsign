@@ -13,11 +13,19 @@ Shows three things:
   2. Buy / Sell / Hold (ML model, gated by verified edge + trend + analysts)
   3. Target price (Wall Street analyst consensus with gauge)
 
+Under the recommendation: a probability cone (forecast.py), a fan of simulated
+price paths for the next 30 sessions.
+
+Plus a "Find low-risk stocks" panel (lowrisk.py): ranks the S&P 500 or the
+Hang Seng by how steady each stock has been, and separates the safe names
+that are fairly priced from the ones that are expensive right now.
+
 Run with:
     streamlit run app.py
 """
 from __future__ import annotations
 
+import html
 import sys
 import warnings
 from datetime import date, timedelta
@@ -37,20 +45,10 @@ from data import analyst as analyst_src
 import indicators
 import regime
 import ml
-<<<<<<< Updated upstream
 import backtest
-=======
-import class_xgb
-import options
-import social_scanner
-import screener
-import trend_momentum
-import trending_advisor
-import signals as signals_mod
-import events as events_mod
-import calibration as calibration_mod
-import signal_log as signal_log_mod
->>>>>>> Stashed changes
+import forecast
+import lowrisk
+import signal_log
 
 st.set_page_config(page_title="Long or Short?", page_icon="$", layout="centered")
 
@@ -88,549 +86,39 @@ st.markdown(
         font-size: 10px; opacity: 0.6; margin-top: 6px;
         text-transform: uppercase; letter-spacing: 0.5px;
     }
+    .lr-wrap { overflow-x: auto; margin: 2px 0 12px 0; }
+    .lr-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    .lr-table th, .lr-table td {
+        border: none !important; border-bottom: 1px solid rgba(128,128,128,.22) !important;
+        padding: 8px 8px; text-align: right; white-space: nowrap; vertical-align: top;
+        font-variant-numeric: tabular-nums;
+    }
+    .lr-table th {
+        font-size: 11px; font-weight: 600; opacity: 0.7;
+        text-transform: uppercase; letter-spacing: 0.5px;
+    }
+    .lr-table th[title] { cursor: help; }
+    .lr-table th:first-child, .lr-table td:first-child { text-align: left; white-space: normal; }
+    .lr-sub { font-size: 12px; opacity: 0.65; }
+    .lr-bench td { opacity: 0.7; border-bottom: none !important; padding-top: 6px; padding-bottom: 2px; }
+    .cone-key { display: flex; flex-wrap: wrap; gap: 4px 18px; font-size: 13px; opacity: 0.85; margin: 4px 0 2px 0; }
+    .cone-key i { display: inline-block; vertical-align: middle; margin-right: 6px; }
+    .cone-key .k-line { width: 18px; border-top: 2px solid; }
+    .cone-key .k-dash { border-top-style: dashed; }
+    .cone-key .k-box  { width: 14px; height: 10px; border-radius: 2px; }
+    @media (max-width: 640px) {   /* phones: fit six columns without sideways scrolling */
+        .lr-table { font-size: 12px; }
+        .lr-table th, .lr-table td { padding: 6px 3px; }
+        .lr-table th { font-size: 9px; letter-spacing: 0; white-space: normal; }
+        .lr-sub { font-size: 11px; }
+    }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
 st.title("Long or Short?")
-<<<<<<< Updated upstream
 st.caption("US + Hong Kong stocks · ML signal + Wall Street consensus")
-=======
-st.caption("XGBoost predicts next-10-day direction · 7-tier signal (STRONG_SHORT → STRONG_LONG) with technical confluence · Structural stops + conviction-scaled sizing")
-
-# ─── Risk / sizing settings (sidebar) ───
-with st.sidebar:
-    st.header("Trade settings")
-    st.caption("Used to size the suggested position. Stays in this browser session only.")
-    account_size = st.number_input(
-        "Account size ($)", min_value=100.0, max_value=10_000_000.0,
-        value=float(st.session_state.get("account_size", 10000.0)),
-        step=500.0, format="%.0f",
-        help="Total trading capital. Position values + risk are computed against this.",
-    )
-    base_risk_pct = st.slider(
-        "Base risk per trade (%)",
-        min_value=0.25, max_value=3.0,
-        value=float(st.session_state.get("base_risk_pct", 1.0)),
-        step=0.25,
-        help="Risked on a 5★ conviction setup. Lower-conviction setups risk proportionally less.",
-    ) / 100.0
-    st.session_state["account_size"] = account_size
-    st.session_state["base_risk_pct"] = base_risk_pct * 100
-
-    st.caption(
-        f"5★ trade risks **${account_size * base_risk_pct:,.0f}** ({base_risk_pct*100:.2f}%). "
-        f"1★ risks **${account_size * base_risk_pct * 0.2:,.0f}** ({base_risk_pct*100*0.2:.2f}%)."
-    )
-    st.divider()
-    st.caption("Not financial advice. Past backtest performance does not guarantee future results.")
-
-# Model-speed selection lives at the top so it applies to BOTH the screener
-# (which scans 25 symbols) and the per-symbol analysis below.
-model_speed = st.radio(
-    "Model",
-    options=["Fast (XGB)", "Best (5-model ensemble)"],
-    index=1,
-    help="Fast: 1 model, ~2s. Best: avg of 5 models, ~10s, +0.07 Sharpe.",
-    horizontal=True,
-)
-use_ensemble = model_speed.startswith("Best")
-
-with st.expander("How this strategy works", expanded=False):
-    st.markdown(
-        """
-**The model**
-- XGBoost classifier predicts P(price up over next 10 trading days) from technicals + regime + lagged returns
-- Class-pooled training when symbol is equity / broad-ETF / crypto (more data, better generalization)
-- Tuned hyperparameters: horizon=10, max_depth=3, n_estimators=100 (selected by FDR-corrected grid search)
-
-**When to act (current threshold: 75% confidence)**
-- **BUY LONG** if P(up) > **0.875**
-- **SELL SHORT** if P(up) < **0.125**
-- **STAY FLAT** otherwise — almost everything at this threshold
-
-⚠ **Important nuance.** "Confidence" here = `|P(up) − 0.5| × 2`. It's distance
-from coin-flip, NOT a calibrated probability of being right. At 75% confidence
-(P(up) > 0.875), backtests show empirical win rate of ~60-65%, not 75%. The
-75% filter mainly serves to *only fire on the strongest possible signals* —
-expect to see FLAT on most queries. If you want more recommendations,
-lower MIN_CONFIDENCE in app.py.
-
-**How to size the trade**
-- Stop loss: **2.5× ATR(14)** against you (volatility-adjusted, tighter for SPY, wider for crypto)
-- Take profit: **2.5× ATR(14)** in your favor (1:1 reward:risk)
-- Time stop: exit after **~30 trading days** (~6 weeks) regardless — model's edge decays past that
-
-**Validated on 12 months × 10 symbols (Setup B)**
-- 56.5% win rate · +16.9% portfolio return · Sharpe 0.97 · Max DD -16.1%
-- 186 trades — fewer than the original 10-bar time stop (265) because longer holds let trades reach take-profit instead of timing out
-
-**Key honest caveat**
-- Strategy underperforms buy-and-hold in strong bull markets (gives up alpha to maintain hedging)
-- Outperforms in bear/crashing markets (e.g., BTC backtest: +23% strategy vs -17% B&H)
-- ~44% of trades will be losers — only manageable with strict ATR stops + position sizing
-- Past backtest performance does not guarantee future results
-
-**Position sizing rule of thumb**
-- Risk **1-2% of account per trade** (use the "risk $/share" number under the recommendation)
-- Example: $10k account, risk $100/trade, AAPL stop $4/share → 25 shares
-        """
-    )
-
-# ─── Trending tickers (apewisdom — Reddit + StockTwits + Twitter aggregator) ───
-with st.expander("Trending tickers", expanded=False):
-    st.caption("Live cross-platform scan via apewisdom.io (aggregates Reddit + StockTwits + Twitter). Each ticker is then scored on trend & momentum and given an objective BUY / ACCUMULATE / WATCH / AVOID / SHORT verdict with a thesis.")
-
-    sc1, sc2 = st.columns([2, 2])
-    filt = sc1.selectbox(
-        "Source",
-        options=list(social_scanner.VALID_FILTERS),
-        index=0,
-        help="all-stocks: combined feed. wallstreetbets/options/etc: source-specific. cryptos: BTC/ETH/etc.",
-    )
-    @st.cache_data(show_spinner=False, ttl=300)
-    def cached_trending_advice(filter_name: str, _ts: int, max_advice: int = 15) -> list[dict]:
-        sigs = social_scanner.scan(limit=max(25, max_advice), filter_name=filter_name)
-        advised = trending_advisor.advise(sigs, max_advice=max_advice)
-        return [{
-            "ticker": a.ticker, "company": a.company_name,
-            "mentions": a.mentions, "yesterday": a.mentions_24h_ago,
-            "social_momentum": a.social_momentum, "social_score": a.social_score,
-            "last_close": a.last_close,
-            "trend_score": a.trend_score, "trend_label": a.trend_label,
-            "momentum_score": a.momentum_score, "momentum_label": a.momentum_label,
-            "rsi_14": a.rsi_14, "adx": a.adx,
-            "ret_5d": a.ret_5d, "ret_20d": a.ret_20d,
-            "verdict": a.verdict, "verdict_color": a.verdict_color,
-            "conviction": a.conviction, "thesis": a.thesis,
-        } for a in advised]
-
-    if sc2.button("Scan now", use_container_width=True):
-        with st.spinner(f"Scanning apewisdom + scoring top tickers ({filt})..."):
-            try:
-                import time as _t
-                rows = cached_trending_advice(filt, int(_t.time() // 300))
-            except Exception as e:
-                st.error(f"Scan failed: {e}")
-                rows = []
-
-        if rows:
-            # ─── Summary table with verdict column ───
-            df_st = pd.DataFrame([{
-                "Ticker": r["ticker"],
-                "Verdict": r["verdict"],
-                "Conv": "★" * r["conviction"],
-                "Trend": (r["trend_label"] or "—").replace("_", " "),
-                "Momentum": (r["momentum_label"] or "—").replace("_", " "),
-                "T score": r["trend_score"],
-                "M score": r["momentum_score"],
-                "RSI": r["rsi_14"],
-                "20d %": (r["ret_20d"] * 100) if r["ret_20d"] is not None else None,
-                "Social Mom×": r["social_momentum"],
-                "Mentions": r["mentions"],
-            } for r in rows])
-            st.dataframe(
-                df_st, use_container_width=True, hide_index=True,
-                column_config={
-                    "Verdict": st.column_config.TextColumn("Verdict", width="small"),
-                    "Conv": st.column_config.TextColumn("Conv", width="small", help="Conviction 1–5"),
-                    "T score": st.column_config.NumberColumn("Trend", format="%+.2f", help="−1..+1"),
-                    "M score": st.column_config.NumberColumn("Mom", format="%+.2f", help="−1..+1"),
-                    "RSI": st.column_config.NumberColumn(format="%.0f"),
-                    "20d %": st.column_config.NumberColumn(format="%+.1f%%"),
-                    "Social Mom×": st.column_config.NumberColumn(format="%.1fx", help="mentions today / yesterday"),
-                },
-            )
-
-            # ─── Verdict-coloured cards with thesis ───
-            st.markdown("##### Per-ticker thesis")
-            for r in rows:
-                price_str = f"${r['last_close']:.2f}" if r["last_close"] else "—"
-                co = r["company"] or ""
-                co_str = f" · <span style='color:#888'>{co}</span>" if co else ""
-                st.markdown(
-                    f"""
-                    <div style="background:{r['verdict_color']}15;
-                                border-left:4px solid {r['verdict_color']};
-                                border-radius:6px; padding:10px 14px; margin:6px 0;">
-                        <div style="display:flex; justify-content:space-between; align-items:center;">
-                            <div>
-                                <b style="font-size:15px; color:#fff;">{r['ticker']}</b>
-                                <span style="color:#aaa; margin-left:6px;">{price_str}</span>
-                                {co_str}
-                            </div>
-                            <div>
-                                <span style="background:{r['verdict_color']}; color:#0E1117;
-                                             padding:3px 10px; border-radius:4px;
-                                             font-weight:700; font-size:12px;">{r['verdict']}</span>
-                                <span style="color:{r['verdict_color']}; margin-left:8px; font-size:13px;">
-                                    {'★' * r['conviction']}<span style="color:#333">{'★' * (5 - r['conviction'])}</span>
-                                </span>
-                            </div>
-                        </div>
-                        <div style="margin-top:6px; font-size:12px; color:#ccc; line-height:1.5;">
-                            {r['thesis']}
-                        </div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-
-            top_buys = [r["ticker"] for r in rows if r["verdict"] == "BUY"][:5]
-            if top_buys:
-                st.caption(f"Highest-conviction BUYs from trending: **{', '.join(top_buys)}** — drop one into the Symbol box below for the full ML analysis.")
-            else:
-                st.caption("No BUY verdicts in the current trending set. Drop any ticker into the Symbol box below for the full ML analysis anyway.")
-            st.caption("⚠ Verdicts are objective rule-based scoring, not financial advice. The crowd is often wrong; size positions accordingly.")
-        elif rows == []:
-            st.info("No tickers returned.")
-
-# ─── Stock screener (find actionable signals across the universe) ───
-with st.expander("Stock screener — find high-conviction signals", expanded=False):
-    st.caption(f"Scans {screener.SCREEN_UNIVERSE_SIZE} symbols across mega-caps, broad ETFs, sector ETFs, industry ETFs, macro/commodity ETFs, international ETFs, and crypto. Surfaces only those meeting the confidence threshold (currently {0.75:.0%}).")
-
-    @st.cache_data(show_spinner=False, ttl=15 * 60)
-    def cached_screen(ensemble_flag: bool, bucket: int) -> list[dict]:
-        rows = screener.screen(use_ensemble=ensemble_flag)
-        return [{
-            "ticker": r.ticker, "class": r.asset_class,
-            "signal": r.signal, "proba": r.proba,
-            "confidence": r.confidence, "last_close": r.last_close,
-        } for r in rows]
-
-    sc_col1, sc_col2 = st.columns([3, 1])
-    sc_col1.write(f"**Click to scan** {screener.SCREEN_UNIVERSE_SIZE} symbols — first run takes ~5-10 min (ensemble) or ~2 min (Fast mode); cached for 15 min afterward.")
-    if sc_col2.button("Run screen", use_container_width=True, key="run_screen"):
-        st.session_state["screen_run"] = True
-
-    if st.session_state.get("screen_run"):
-        with st.spinner("Scanning 25 symbols..."):
-            try:
-                import time as _t
-                screen_rows = cached_screen(use_ensemble, int(_t.time() // (15 * 60)))
-            except Exception as e:
-                st.error(f"Screen failed: {e}")
-                screen_rows = []
-
-        if screen_rows:
-            # Classify every row into the tier ladder using model probability alone.
-            for r in screen_rows:
-                idx = signals_mod._proba_to_tier_idx(r["proba"])
-                tier_key, tier_label, tier_color, tier_dir = signals_mod.TIERS[idx]
-                r["tier_idx"] = idx
-                r["tier_key"] = tier_key
-                r["tier_label"] = tier_label
-                r["tier_color"] = tier_color
-                r["tier_dir"] = tier_dir
-
-            longs = sorted(
-                [r for r in screen_rows if r["tier_dir"] > 0],
-                key=lambda r: r["proba"], reverse=True,
-            )
-            shorts = sorted(
-                [r for r in screen_rows if r["tier_dir"] < 0],
-                key=lambda r: r["proba"],
-            )
-            strong_long = [r for r in longs if r["tier_key"] == "STRONG_LONG"]
-            strong_short = [r for r in shorts if r["tier_key"] == "STRONG_SHORT"]
-
-            def _render_screener_table(rows: list[dict]) -> None:
-                df_t = pd.DataFrame([{
-                    "Ticker": r["ticker"],
-                    "Tier": r["tier_label"],
-                    "P(up)": r["proba"],
-                    "Edge": abs(r["proba"] - 0.5) * 100,
-                    "Class": r["class"],
-                    "Price": r["last_close"],
-                } for r in rows])
-                st.dataframe(
-                    df_t, use_container_width=True, hide_index=True,
-                    column_config={
-                        "P(up)": st.column_config.NumberColumn(format="%.1f%%"),
-                        "Edge": st.column_config.NumberColumn(format="%.1f pp", help="Percentage points away from 50/50"),
-                        "Price": st.column_config.NumberColumn(format="$%.2f"),
-                    },
-                )
-
-            # ── Headline section: prefer STRONG; if none, fall back to next-best ──
-            if strong_long or strong_short:
-                if strong_long:
-                    st.markdown(f"### STRONG BUY candidates ({len(strong_long)})  —  P(up) ≥ 65%")
-                    _render_screener_table(strong_long[:10])
-                    top = ", ".join(r["ticker"] for r in strong_long[:5])
-                    st.caption(f"Drop one into the Symbol input below for full analysis. Top: **{top}**")
-                if strong_short:
-                    st.markdown(f"### STRONG SHORT candidates ({len(strong_short)})  —  P(up) < 35%")
-                    _render_screener_table(strong_short[:10])
-                    top = ", ".join(r["ticker"] for r in strong_short[:5])
-                    st.caption(f"Top: **{top}**")
-            else:
-                # No STRONG — surface the next-best directional leans instead of giving up.
-                long_side = [r for r in longs if r["tier_key"] in ("LONG", "LEAN_LONG")][:10]
-                short_side = [r for r in shorts if r["tier_key"] in ("SHORT", "LEAN_SHORT")][:10]
-                st.info(
-                    f"No symbol cleared the STRONG threshold (P(up) ≥ 65% or ≤ 35%) right now — "
-                    f"the model isn't seeing a high-confidence setup across the {len(screen_rows)}-symbol universe. "
-                    f"That's normal — most days the answer is to wait. "
-                    f"The strongest current leans are shown below; cross-reference with the "
-                    f"**Trend & momentum tracker** panel to find ones where technicals confirm."
-                )
-                if long_side:
-                    st.markdown(f"##### Strongest LONG leans ({len(long_side)})")
-                    _render_screener_table(long_side)
-                if short_side:
-                    st.markdown(f"##### Strongest SHORT leans ({len(short_side)})")
-                    _render_screener_table(short_side)
-                if not long_side and not short_side:
-                    st.warning(
-                        "Every symbol is reading FLAT (P(up) between 48% and 52%). "
-                        "The market is genuinely undecided — best move is to sit out today."
-                    )
-
-            with st.expander(f"All {len(screen_rows)} results (sorted by edge)"):
-                all_sorted = sorted(screen_rows, key=lambda r: abs(r["proba"] - 0.5), reverse=True)
-                df_all = pd.DataFrame([{
-                    "Ticker": r["ticker"],
-                    "Class": r["class"],
-                    "Tier": r["tier_label"],
-                    "P(up)": r["proba"],
-                    "Edge": abs(r["proba"] - 0.5) * 100,
-                    "Price": r["last_close"],
-                } for r in all_sorted])
-                st.dataframe(
-                    df_all, use_container_width=True, hide_index=True,
-                    column_config={
-                        "P(up)": st.column_config.NumberColumn(format="%.1f%%"),
-                        "Edge": st.column_config.NumberColumn(format="%.1f pp"),
-                        "Price": st.column_config.NumberColumn(format="$%.2f"),
-                    },
-                )
-
-# ─── Trend & momentum tracker (pure indicators, no ML) ───
-with st.expander("Trend & momentum tracker", expanded=False):
-    st.caption(
-        f"Indicator-based scan of {screener.SCREEN_UNIVERSE_SIZE} symbols. "
-        "Trend = SMA50/SMA200 alignment + price vs SMA200 + ADX×DI direction. "
-        "Momentum = 20d/5d returns + RSI distance from 50 + MACD histogram. "
-        "**Aligned** rows have trend & momentum pointing the same way — strongest directional setups."
-    )
-
-    @st.cache_data(show_spinner=False, ttl=15 * 60)
-    def cached_trend_momentum(bucket: int) -> list[dict]:
-        rows = trend_momentum.track()
-        return [{
-            "ticker": r.ticker, "class": r.asset_class,
-            "trend_score": r.trend_score, "trend_label": r.trend_label,
-            "momentum_score": r.momentum_score, "momentum_label": r.momentum_label,
-            "combined_score": r.combined_score, "aligned": r.aligned,
-            "adx": r.adx, "rsi_14": r.rsi_14,
-            "ret_5d": r.ret_5d, "ret_20d": r.ret_20d,
-            "last_close": r.last_close,
-        } for r in rows]
-
-    tm_col1, tm_col2 = st.columns([3, 1])
-    tm_col1.write(f"**Click to scan.** Uses cached OHLC data — typically <30s. Re-cached for 15 min.")
-    if tm_col2.button("Run tracker", use_container_width=True, key="run_tm"):
-        st.session_state["tm_run"] = True
-
-    if st.session_state.get("tm_run"):
-        with st.spinner(f"Scanning {screener.SCREEN_UNIVERSE_SIZE} symbols for trend + momentum..."):
-            try:
-                import time as _t
-                tm_rows = cached_trend_momentum(int(_t.time() // (15 * 60)))
-            except Exception as e:
-                st.error(f"Tracker failed: {e}")
-                tm_rows = []
-
-        if tm_rows:
-            aligned_rows = [r for r in tm_rows if r["aligned"]]
-
-            tab_aligned, tab_trend, tab_mom, tab_all = st.tabs([
-                f"Aligned setups ({len(aligned_rows)})",
-                "Strongest trends",
-                "Strongest momentum",
-                f"All {len(tm_rows)}",
-            ])
-
-            def _fmt_rows(rows: list[dict]) -> pd.DataFrame:
-                return pd.DataFrame([{
-                    "Ticker": r["ticker"],
-                    "Class": r["class"],
-                    "Trend": r["trend_label"].replace("_", " "),
-                    "Momentum": r["momentum_label"].replace("_", " "),
-                    "Trend score": r["trend_score"],
-                    "Mom score": r["momentum_score"],
-                    "Combined": r["combined_score"],
-                    "RSI": r["rsi_14"],
-                    "ADX": r["adx"],
-                    "5d %": r["ret_5d"] * 100,
-                    "20d %": r["ret_20d"] * 100,
-                    "Price": r["last_close"],
-                    "Aligned": "yes" if r["aligned"] else "—",
-                } for r in rows])
-
-            col_cfg = {
-                "Trend score": st.column_config.NumberColumn(format="%+.2f", help="-1..+1"),
-                "Mom score": st.column_config.NumberColumn(format="%+.2f", help="-1..+1"),
-                "Combined": st.column_config.NumberColumn(format="%+.2f", help="trend + momentum, -2..+2"),
-                "RSI": st.column_config.NumberColumn(format="%.0f"),
-                "ADX": st.column_config.NumberColumn(format="%.0f", help=">25 = trending"),
-                "5d %": st.column_config.NumberColumn(format="%+.1f%%"),
-                "20d %": st.column_config.NumberColumn(format="%+.1f%%"),
-                "Price": st.column_config.NumberColumn(format="$%.2f"),
-            }
-
-            with tab_aligned:
-                if aligned_rows:
-                    aligned_sorted = sorted(aligned_rows, key=lambda r: abs(r["combined_score"]), reverse=True)
-                    st.dataframe(_fmt_rows(aligned_sorted), use_container_width=True,
-                                 hide_index=True, column_config=col_cfg)
-                    top_up = [r["ticker"] for r in aligned_sorted if r["combined_score"] > 0][:5]
-                    top_dn = [r["ticker"] for r in aligned_sorted if r["combined_score"] < 0][:5]
-                    if top_up:
-                        st.caption(f"Strongest bull setups: **{', '.join(top_up)}**")
-                    if top_dn:
-                        st.caption(f"Strongest bear setups: **{', '.join(top_dn)}**")
-                else:
-                    st.info("No symbols with aligned trend + momentum. Market is mixed.")
-
-            with tab_trend:
-                trend_sorted = sorted(tm_rows, key=lambda r: abs(r["trend_score"]), reverse=True)[:25]
-                st.dataframe(_fmt_rows(trend_sorted), use_container_width=True,
-                             hide_index=True, column_config=col_cfg)
-
-            with tab_mom:
-                mom_sorted = sorted(tm_rows, key=lambda r: abs(r["momentum_score"]), reverse=True)[:25]
-                st.dataframe(_fmt_rows(mom_sorted), use_container_width=True,
-                             hide_index=True, column_config=col_cfg)
-
-            with tab_all:
-                st.dataframe(_fmt_rows(tm_rows), use_container_width=True,
-                             hide_index=True, column_config=col_cfg)
-
-# ─── Signal log + live hit rate (the diagnostic loop) ───
-with st.expander("Signal log & live hit rate", expanded=False):
-    st.caption(
-        "Every tier verdict the app produces is appended to a JSONL log "
-        "(`quant/signal_log.jsonl`). Once each signal's 10-day horizon elapses, "
-        "the actual price action is replayed against the suggested stop/TP to "
-        "determine the outcome. Live hit rate = empirical proof that the "
-        "model + tier system is working out-of-sample, NOT in-backtest."
-    )
-
-    log_df_raw = signal_log_mod.load_log()
-    if log_df_raw.empty:
-        st.info(
-            "No signals logged yet. Every time you click **Get recommendation** "
-            "for a symbol, the produced verdict is logged here. Come back after "
-            "a few weeks to see the live hit rate."
-        )
-    else:
-        log_col1, log_col2 = st.columns([3, 1])
-        log_col1.write(
-            f"**{len(log_df_raw)} signals logged.** Click to resolve outcomes "
-            f"against actual price action (replays stops/TPs bar-by-bar)."
-        )
-        do_resolve = log_col2.button("Resolve outcomes", use_container_width=True, key="resolve_log")
-
-        if do_resolve or st.session_state.get("log_resolved_df") is not None:
-            if do_resolve:
-                with st.spinner("Resolving outcomes against historical bars..."):
-                    try:
-                        def _get_bars(sym: str, start: str) -> pd.DataFrame:
-                            return sources.get_bars(sym, start, use_cache=True)
-                        resolved = signal_log_mod.resolve_outcomes(log_df_raw, _get_bars)
-                        st.session_state["log_resolved_df"] = resolved
-                    except Exception as e:
-                        st.error(f"Resolution failed: {e}")
-                        st.session_state["log_resolved_df"] = log_df_raw.assign(
-                            resolved=False, outcome="error", pnl_pct=None,
-                        )
-            resolved = st.session_state.get("log_resolved_df", log_df_raw)
-            stats = signal_log_mod.live_stats(resolved)
-
-            # ── Headline metrics ──
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Total signals", stats.get("total", 0))
-            m2.metric("Resolved", stats.get("resolved", 0))
-            m3.metric("Pending", stats.get("pending", 0))
-            wr = stats.get("win_rate_overall")
-            if wr is not None:
-                m4.metric("Live win rate", f"{wr*100:.1f}%",
-                          help=f"Across {stats.get('non_flat_resolved', 0)} non-flat resolved signals")
-            else:
-                m4.metric("Live win rate", "—", help="No resolved non-flat signals yet")
-
-            # ── Hit rate by tier (compare to calibrator's promised band) ──
-            by_tier = stats.get("by_tier")
-            if by_tier is not None and not by_tier.empty:
-                st.markdown("##### Hit rate by tier")
-                st.dataframe(
-                    by_tier.rename(columns={"n": "N", "wins": "Wins", "win_rate": "Win rate", "avg_pnl": "Avg PnL"}),
-                    use_container_width=True, hide_index=True,
-                    column_config={
-                        "Win rate": st.column_config.NumberColumn(format="%.1f%%"),
-                        "Avg PnL": st.column_config.NumberColumn(format="%+.2f%%"),
-                    },
-                )
-
-            by_conv = stats.get("by_conviction")
-            if by_conv is not None and not by_conv.empty:
-                st.markdown("##### Hit rate by conviction (★)")
-                st.dataframe(
-                    by_conv.rename(columns={"n": "N", "wins": "Wins", "win_rate": "Win rate", "avg_pnl": "Avg PnL"}),
-                    use_container_width=True, hide_index=True,
-                    column_config={
-                        "Win rate": st.column_config.NumberColumn(format="%.1f%%"),
-                        "Avg PnL": st.column_config.NumberColumn(format="%+.2f%%"),
-                    },
-                )
-
-            st.markdown("##### Last 25 signals")
-            recent_cols = ["ts", "symbol", "entry_date", "entry_price", "label",
-                           "conviction", "proba_raw", "outcome", "pnl_pct"]
-            available = [c for c in recent_cols if c in resolved.columns]
-            recent = resolved.sort_values("ts", ascending=False).head(25)[available]
-            st.dataframe(
-                recent, use_container_width=True, hide_index=True,
-                column_config={
-                    "entry_price": st.column_config.NumberColumn(format="$%.2f"),
-                    "proba_raw": st.column_config.NumberColumn(format="%.1f%%"),
-                    "pnl_pct": st.column_config.NumberColumn(format="%+.2f%%"),
-                },
-            )
-        else:
-            st.caption("Click **Resolve outcomes** to score the log against actual price action.")
-            recent_cols = ["ts", "symbol", "entry_date", "entry_price", "label",
-                           "conviction", "proba_raw"]
-            available = [c for c in recent_cols if c in log_df_raw.columns]
-            recent = log_df_raw.sort_values("ts", ascending=False).head(25)[available]
-            st.dataframe(
-                recent, use_container_width=True, hide_index=True,
-                column_config={
-                    "entry_price": st.column_config.NumberColumn(format="$%.2f"),
-                    "proba_raw": st.column_config.NumberColumn(format="%.1f%%"),
-                },
-            )
-
-symbol = st.text_input(
-    "Symbol", value="SPY",
-    help="e.g. AAPL, SPY, QQQ, BTC-USD",
-).upper().strip()
-
-# Cache lifetime for data + model predictions. After this, fresh OHLC fetched,
-# models retrained. Live spot quote refreshes separately at 30s.
-CACHE_TTL_SECONDS = 15 * 60  # 15 minutes
-AUTO_REFRESH_MS = CACHE_TTL_SECONDS * 1000  # full page rerun cadence
-
-# Minimum confidence to recommend a trade. 0.75 confidence == |P(up) - 0.5| > 0.375,
-# so effective long/short thresholds are P(up) > 0.875 or < 0.125. Very high bar —
-# most signals will resolve to FLAT. Honest note: model "confidence" is distance
-# from coin-flip, NOT calibrated probability of being right. Empirical win rate
-# at these extreme probabilities is ~60-65% from backtests, not 75%.
-MIN_CONFIDENCE = 0.75
->>>>>>> Stashed changes
 
 
 # ─── Symbol handling (HK-aware) ───
@@ -681,6 +169,196 @@ for row in chip_rows:
     for col, (sym, name) in zip(cols, row):
         col.button(name, key=f"chip_{sym}", on_click=_pick, args=(sym,), use_container_width=True)
 
+
+# ─── Low-risk stock finder (steady names at a sensible price — no ML) ───
+@st.cache_data(show_spinner=False, ttl=15 * 60)
+def load_low_risk(market_key: str) -> lowrisk.LowRiskScreen:
+    # lowrisk.screen keeps its own per-day disk cache, so after the first run
+    # of the day this is a file read; the short TTL lets failed P/E lookups heal.
+    return lowrisk.screen(market_key)
+
+
+def _fmt_day(iso: str) -> str:
+    d = date.fromisoformat(iso)
+    return f"{d.day} {d:%b %Y}"
+
+
+def _low_risk_table(res: lowrisk.LowRiskScreen, symbols: list[str], with_comparison: bool) -> str:
+    """Compact HTML table (ticker + name over sector, then the four numbers that
+    matter). Company and sector text comes from a CSV, so it is escaped."""
+    mk = lowrisk.MARKETS[res.market]
+    n_sell = len(res.selloffs)
+    pct = lambda v, fmt: "—" if v is None or pd.isna(v) else format(v * 100, fmt) + "%"
+    tips = {
+        "Worst drop": "Biggest fall from a high to the low that followed, in the last 5 years",
+        "In sell-offs": f"Average move during the {n_sell} times the {mk.benchmark_name} fell "
+                        f"{mk.selloff_threshold * 100:.0f}% or more from a record high",
+        "P/E": f"Price ÷ yearly earnings per share (the lower of last year's and next year's forecast). "
+               f"{lowrisk.PRICEY_PE:.0f} or more counts as pricey",
+        "Yield": "Dividends paid over the last 12 months ÷ price (includes one-off special dividends)",
+    }
+    head = "<th>Stock</th><th>Price</th>" + "".join(
+        f'<th title="{html.escape(tip)}">{label}</th>' for label, tip in tips.items()
+    )
+    rows = []
+    for sym, r in res.table.loc[symbols].iterrows():
+        pe = "—" if pd.isna(r["pe"]) else f"{r['pe']:.0f}"
+        rows.append(
+            f"<tr><td><b>{html.escape(str(sym))}</b> {html.escape(str(r['name']))}"
+            f"<div class='lr-sub'>{html.escape(str(r['sector']))}</div></td>"
+            f"<td>{mk.currency}{r['price']:,.2f}</td><td>{pct(r['worst_drop'], '.0f')}</td>"
+            f"<td>{pct(r['avg_selloff'], '+.1f')}</td><td>{pe}</td><td>{pct(r['div_yield'], '.1f')}</td></tr>"
+        )
+    if with_comparison:
+        for label, sub, d in (
+            (mk.benchmark_name, "the index itself, for comparison", res.benchmark),
+            ("Typical stock", "the median stock in the index", res.median),
+        ):
+            rows.append(
+                f"<tr class='lr-bench'><td><b>{html.escape(label)}</b><div class='lr-sub'>{sub}</div></td>"
+                f"<td>—</td><td>{pct(d.get('worst_drop'), '.0f')}</td><td>{pct(d.get('avg_selloff'), '+.1f')}</td>"
+                f"<td>—</td><td>{pct(d.get('div_yield'), '.1f')}</td></tr>"
+            )
+    return (
+        "<div class='lr-wrap'><table class='lr-table'>"
+        f"<thead><tr>{head}</tr></thead><tbody>{''.join(rows)}</tbody></table></div>"
+    )
+
+
+def render_low_risk(res: lowrisk.LowRiskScreen) -> None:
+    mk = lowrisk.MARKETS[res.market]
+    t = res.table
+    n_sell = len(res.selloffs)
+
+    st.markdown(
+        f"**{len(t)} stocks ranked** from safest to riskiest · prices as of {_fmt_day(res.as_of)} · "
+        f"{int(t['passes'].sum())} pass every safety check"
+    )
+    if n_sell and res.selloffs[-1].recovered is None:
+        last = res.selloffs[-1]
+        st.warning(
+            f"The {mk.benchmark_name} is in a sell-off right now: it fell {abs(last.depth) * 100:.0f}% "
+            f"from its high on {_fmt_day(last.peak)} to its low on {_fmt_day(last.trough)} and has not recovered yet.",
+            icon="⚠️",
+        )
+
+    tab_short, tab_all = st.tabs(["Short list", f"All {len(t)} ranked"])
+
+    with tab_short:
+        have_pe = bool(res.fair) and (t.loc[res.fair, "valuation"] != lowrisk.UNKNOWN).any()
+        if not res.fair and not res.pricey:
+            st.info("No stock passes every safety check right now. The full ranking is in the next tab.")
+        if res.fair:
+            if have_pe:
+                st.markdown("##### Low risk at a fair price")
+                st.caption(f"Safest first. At most {lowrisk.MAX_PER_SECTOR} per sector, so the list is not all utilities.")
+            else:
+                st.markdown("##### Lowest-risk stocks")
+                st.caption("Valuation data is unavailable right now, so these are **not** checked for price. Try again in a few minutes.")
+            st.markdown(_low_risk_table(res, res.fair, with_comparison=True), unsafe_allow_html=True)
+
+            st.caption("Tap one for the full Long or Short? analysis:")
+            picks = res.fair[:6]
+            for col, sym in zip(st.columns(len(picks)), picks):
+                col.button(sym, key=f"lr_pick_{res.market}_{sym}", on_click=_pick, args=(sym,), use_container_width=True)
+
+        if res.pricey:
+            st.markdown("##### Low risk, but pricey right now")
+            st.caption(
+                f"Just as steady, but trading at {lowrisk.PRICEY_PE:.0f}× earnings or more. "
+                "You would be paying up for the safety, usually because other investors have already piled in."
+            )
+            st.markdown(_low_risk_table(res, res.pricey, with_comparison=not res.fair), unsafe_allow_html=True)
+
+        missing = res.unpriced + res.pending
+        if missing and have_pe:
+            st.caption(f"Safe enough to list but no P/E available, so left out above: {', '.join(missing)}.")
+
+        if res.fair or res.pricey:
+            st.caption(
+                "**Worst drop**: biggest fall from a high in 5 years · "
+                f"**In sell-offs**: average move during the {n_sell} times the {mk.benchmark_name} fell "
+                f"{mk.selloff_threshold * 100:.0f}%+ · "
+                f"**P/E**: price ÷ yearly earnings ({lowrisk.PRICEY_PE:.0f}+ counts as pricey) · "
+                "**Yield**: last 12 months' dividends ÷ price"
+            )
+
+    with tab_all:
+        all_df = pd.DataFrame({
+            "#": t["risk_rank"],
+            "Stock": t.index,
+            "Company": t["name"],
+            "Sector": t["sector"],
+            "Price": t["price"],
+            "Swings": t["vol"] * 100,
+            "Worst drop": t["worst_drop"] * 100,
+            "In sell-offs": t["avg_selloff"] * 100,
+            "5y return": t["cagr5"] * 100,
+            "Yield": t["div_yield"] * 100,
+            "Short-listed": t["gate_note"].where(~t["passes"], "✓ passes"),
+        })
+        st.dataframe(
+            all_df, use_container_width=True, hide_index=True, height=420,
+            column_config={
+                "#": st.column_config.NumberColumn(help="Risk rank: 1 = steadiest stock in the index."),
+                "Price": st.column_config.NumberColumn(format=f"{mk.currency}%.2f"),
+                "Swings": st.column_config.NumberColumn(
+                    format="%.0f%%", help="Volatility: how far the price typically moves in a year, up or down."),
+                "Worst drop": st.column_config.NumberColumn(
+                    format="%.0f%%", help="Biggest fall from a high to the low that followed, in the last 5 years."),
+                "In sell-offs": st.column_config.NumberColumn(
+                    format="%+.1f%%", help=f"Average move during the {n_sell} {mk.benchmark_name} sell-offs."),
+                "5y return": st.column_config.NumberColumn(
+                    format="%+.0f%%", help="Average yearly return over 5 years, dividends included."),
+                "Yield": st.column_config.NumberColumn(
+                    format="%.1f%%", help="Dividends paid over the last 12 months ÷ price."),
+                "Short-listed": st.column_config.TextColumn(help="Passes every safety check, or the first one it fails."),
+            },
+        )
+
+    if res.selloffs:
+        eps = " · ".join(
+            f"{_fmt_day(e.peak)} → {_fmt_day(e.trough)} ({e.depth * 100:.0f}%)" for e in res.selloffs
+        )
+        st.caption(f"Sell-offs measured ({mk.benchmark_name}, high to low): {eps}")
+    st.caption(
+        "How it works: each stock is ranked on price swings, sensitivity to the index, its worst drop and worst month. "
+        f"To be short-listed it must be in the safest quarter, have returned at least {lowrisk.GATE_MIN_CAGR * 100:.0f}% a year "
+        f"over 3 and 5 years, sit no more than {abs(lowrisk.GATE_MIN_VS_MA200) * 100:.0f}% below its 200-day average, and have "
+        "fallen less than the index in most sell-offs. Even the steadiest stock here has had a double-digit fall, and past "
+        "calm does not guarantee future calm — spread money across several stocks and sectors. Not financial advice."
+    )
+
+
+with st.expander("Find low-risk stocks", expanded=False):
+    st.caption(
+        "Ranks every stock in an index by how steady it has been over five years — price swings, biggest drops, "
+        "and how it held up each time the market sold off — then checks you would not be overpaying. "
+        "Price history only, no ML."
+    )
+    lr_c1, lr_c2 = st.columns([3, 2])
+    lr_market = lr_c1.radio(
+        "Market", options=list(lowrisk.MARKETS), format_func=lambda k: lowrisk.MARKETS[k].label,
+        horizontal=True, label_visibility="collapsed", key="lr_market",
+    )
+    if lr_c2.button("Find low-risk stocks", key="lr_run", use_container_width=True):
+        st.session_state.setdefault("lr_requested", set()).add(lr_market)
+
+    if lr_market in st.session_state.get("lr_requested", set()):
+        with st.spinner(
+            f"Ranking {lowrisk.MARKETS[lr_market].label} on five years of prices — "
+            "about a minute the first time each day, instant after that..."
+        ):
+            try:
+                lr_result = load_low_risk(lr_market)
+            except Exception as e:
+                lr_result = None
+                st.error(f"Could not run the low-risk screen: {e}")
+        if lr_result is not None:
+            render_low_risk(lr_result)
+    else:
+        st.caption("Press the button to run it. The first run of the day downloads prices for the whole index and takes about a minute.")
+
 symbol = normalize_symbol(st.session_state.get("sym_input", ""))
 if not symbol:
     st.info("Pick a stock above or type a symbol — results appear instantly.")
@@ -695,30 +373,44 @@ MIN_EDGE_TRADES = 15
 MIN_EDGE_SHARPE = 0.3
 
 # 4 years: ~1000 bars → 500 to train walk-forward + ~500 out-of-sample to verify.
-START_ISO = (date.today() - timedelta(days=4 * 365)).isoformat()
+# The window follows the day data/sources.py names its per-day price files by,
+# so the window and the files roll over together, once a day.
+TODAY = sources.today_utc()
+START_ISO = (TODAY - timedelta(days=4 * 365)).isoformat()
+END_ISO = TODAY.isoformat()
+
+# How long things are remembered between page loads:
+#  - Prices and VIX are not held in Streamlit's cache at all. The data layer
+#    keeps one file per symbol per day, so a rerun is a file read and the next
+#    day's rerun reads the next day's file.
+#  - The analyst view has no file behind it, so it is re-asked this often.
+#  - Model results are keyed on the price data itself and recompute exactly
+#    when the data changes; the limits below only evict results nobody needs.
+ANALYST_TTL_SECONDS = 15 * 60
+MODEL_CACHE_TTL_SECONDS = 24 * 60 * 60
+CACHE_MAX_ENTRIES = 200
 
 
-@st.cache_data(show_spinner=False)
 def load_bars(sym: str) -> pd.DataFrame:
-    df = sources.get_bars(sym, START_ISO, use_cache=True)
+    df = sources.get_bars(sym, START_ISO, END_ISO, use_cache=True)
     df = indicators.attach_all(df)
     df = regime.label(df)
     return df
 
 
-@st.cache_data(show_spinner=False)
 def load_macro() -> pd.DataFrame | None:
     try:
-        return macro_src.get_vix(START_ISO, date.today().isoformat())
+        return macro_src.get_vix(START_ISO, END_ISO)
     except Exception:
         return None
 
 
-@st.cache_data(show_spinner=False)
-def load_analyst(sym: str) -> dict | None:
+@st.cache_data(show_spinner=False, ttl=ANALYST_TTL_SECONDS, max_entries=CACHE_MAX_ENTRIES)
+def _fetch_analyst(sym: str) -> dict:
+    """Raises when Yahoo cannot be reached, so that a failed lookup is not remembered."""
     view = analyst_src.get_analyst_view(sym)
     if view is None:
-        return None
+        raise RuntimeError(f"analyst lookup failed for {sym}")
     return {
         "mean_target": view.mean_target,
         "high_target": view.high_target,
@@ -735,10 +427,20 @@ def load_analyst(sym: str) -> dict | None:
     }
 
 
-@st.cache_data(show_spinner=False)
-def get_ml_signal(sym: str, _df_hash: int) -> dict:
-    """Ensemble ML signal at multiple horizons; return the strongest signal."""
-    macro_df = load_macro()
+def load_analyst(sym: str) -> dict | None:
+    """Analyst view, or None when the lookup failed (it is retried on the next load)."""
+    try:
+        return _fetch_analyst(sym)
+    except Exception:
+        return None
+
+
+@st.cache_data(show_spinner=False, ttl=MODEL_CACHE_TTL_SECONDS, max_entries=CACHE_MAX_ENTRIES)
+def get_ml_signal(df: pd.DataFrame, macro_df: pd.DataFrame | None) -> dict:
+    """Ensemble ML signal at multiple horizons; return the strongest signal.
+
+    Cached on the contents of `df` and `macro_df`: same data, same answer.
+    """
     signals: list[dict] = []
     for horizon in (5, 10, 20):
         try:
@@ -753,22 +455,26 @@ def get_ml_signal(sym: str, _df_hash: int) -> dict:
     return max(signals, key=lambda s: s.get("confidence", 0.0))
 
 
-@st.cache_data(show_spinner=False)
-def check_edge(sym: str, _df_hash: int) -> dict | None:
+@st.cache_data(show_spinner=False, ttl=MODEL_CACHE_TTL_SECONDS, max_entries=CACHE_MAX_ENTRIES)
+def _walk_forward(df: pd.DataFrame, macro_df: pd.DataFrame | None) -> dict:
+    """Cached on the contents of `df` and `macro_df`. Raises when it cannot run."""
+    wf = ml.EnsembleWalkForward(train_size=500, step_size=60)
+    positions = wf.positions(df, macro_df=macro_df)
+    result = backtest.run(df, positions, fee_bps=1.0, slippage_bps=1.0)
+    m = result.metrics
+    return {
+        "win_rate": float(m.get("win_rate", 0.0)),
+        "sharpe": float(m.get("sharpe", 0.0)),
+        "trades": int(m.get("trades", 0)),
+        "total_return": float(m.get("total_return", 0.0)),
+    }
+
+
+def check_edge(df: pd.DataFrame, macro_df: pd.DataFrame | None) -> dict | None:
     """Walk-forward backtest on this exact symbol: does the model actually
     have a historical edge here? None = can't verify = don't trade."""
     try:
-        macro_df = load_macro()
-        wf = ml.EnsembleWalkForward(train_size=500, step_size=60)
-        positions = wf.positions(df, macro_df=macro_df)
-        result = backtest.run(df, positions, fee_bps=1.0, slippage_bps=1.0)
-        m = result.metrics
-        return {
-            "win_rate": float(m.get("win_rate", 0.0)),
-            "sharpe": float(m.get("sharpe", 0.0)),
-            "trades": int(m.get("trades", 0)),
-            "total_return": float(m.get("total_return", 0.0)),
-        }
+        return _walk_forward(df, macro_df)
     except Exception:
         return None
 
@@ -842,6 +548,162 @@ def gated_signal(
     return "SELL", "sell", rationale
 
 
+# ─── Probability cone: a fan of simulated price paths (forecast.py) ───
+CONE_SESSIONS = 30
+CONE_CHECKPOINTS = (10, 30)   # sessions ahead listed in the table under the chart
+# One hue for everything simulated, grey for what actually happened. Both clear
+# 3:1 contrast on Streamlit's light and dark backgrounds.
+CONE_COLOR = "#2f86e8"
+ACTUAL_COLOR = "#7d8590"
+CONE_OUTER_OPACITY = 0.20     # the 90% band; the 50% band is drawn on top of it
+CONE_INNER_OPACITY = 0.25
+
+
+@st.cache_data(show_spinner=False, ttl=MODEL_CACHE_TTL_SECONDS, max_entries=CACHE_MAX_ENTRIES)
+def simulate_cone(spot: float, daily_vol: float, win_prob: float, direction: str) -> pd.DataFrame:
+    return forecast.simulate_cone(spot, daily_vol, win_prob, direction, days=CONE_SESSIONS)
+
+
+def trades_at_weekends(index: pd.DatetimeIndex) -> bool:
+    """True for symbols with weekend bars (crypto): their sessions are calendar days."""
+    return bool((index[-30:].day_of_week >= 5).any())
+
+
+def session_dates(index: pd.DatetimeIndex, n: int) -> pd.DatetimeIndex:
+    """The last bar's date and the n sessions after it, as plain dates.
+
+    Exchange holidays are not skipped, so the far end of the axis is approximate.
+    """
+    last = index[-1].tz_localize(None).normalize()
+    return pd.date_range(last, periods=n + 1, freq="D" if trades_at_weekends(index) else "B")
+
+
+def cone_chart(closes: pd.Series, cone: pd.DataFrame, cur: str) -> alt.LayerChart:
+    """Recent closes, then the simulated fan: 90% band, 50% band, median path."""
+    money = lambda v: f"{cur}{v:,.2f}"
+    actual = pd.DataFrame({
+        "date": closes.index.tz_localize(None).normalize(),
+        "price": closes.to_numpy(),
+    })
+    sim = cone.assign(date=session_dates(closes.index, len(cone) - 1))
+
+    # One row per date for the hover read-out. The fan's first row is the last
+    # close itself, so it is left to the actual-price rows.
+    tips = pd.concat([
+        pd.DataFrame({
+            "date": actual["date"],
+            "Price": [f"{money(v)} (actual close)" for v in actual["price"]],
+            "Half of the paths": "—",
+            "90% of the paths": "—",
+        }),
+        pd.DataFrame({
+            "date": sim["date"],
+            "Price": [f"{money(v)} (middle path)" for v in sim["p50"]],
+            "Half of the paths": [f"{money(a)} to {money(b)}" for a, b in zip(sim["p25"], sim["p75"])],
+            "90% of the paths": [f"{money(a)} to {money(b)}" for a, b in zip(sim["p5"], sim["p95"])],
+        }).iloc[1:],
+    ], ignore_index=True)
+
+    x = alt.X("date:T", axis=alt.Axis(title=None, grid=False))
+    y_scale = alt.Scale(zero=False)
+    fan = alt.Chart(sim)
+    outer = fan.mark_area(color=CONE_COLOR, opacity=CONE_OUTER_OPACITY).encode(
+        x=x, y=alt.Y("p5:Q", scale=y_scale, axis=alt.Axis(title=None)), y2="p95:Q")
+    inner = fan.mark_area(color=CONE_COLOR, opacity=CONE_INNER_OPACITY).encode(
+        x=x, y=alt.Y("p25:Q", scale=y_scale), y2="p75:Q")
+    median = fan.mark_line(color=CONE_COLOR, strokeWidth=2, strokeDash=[6, 4]).encode(
+        x=x, y=alt.Y("p50:Q", scale=y_scale))
+    history = alt.Chart(actual).mark_line(color=ACTUAL_COLOR, strokeWidth=2).encode(
+        x=x, y=alt.Y("price:Q", scale=y_scale))
+
+    # Hover: wide invisible rules catch the pointer anywhere in the plot and
+    # carry the read-out; a hairline marks the date being read.
+    nearest = alt.selection_point(fields=["date"], nearest=True, on="mouseover", clear="mouseout", empty=False)
+    catcher = alt.Chart(tips).mark_rule(strokeWidth=8, opacity=0).encode(
+        x=x,
+        tooltip=[
+            alt.Tooltip("date:T", title="Date", format="%a %d %b %Y"),
+            alt.Tooltip("Price:N"),
+            alt.Tooltip("Half of the paths:N"),
+            alt.Tooltip("90% of the paths:N"),
+        ],
+    ).add_params(nearest)
+    crosshair = alt.Chart(tips).mark_rule(color=ACTUAL_COLOR, strokeWidth=1).encode(x=x).transform_filter(nearest)
+
+    return (outer + inner + median + history + crosshair + catcher).properties(height=240)
+
+
+CONE_KEY_HTML = f"""
+<div class="cone-key">
+  <span><i class="k-line" style="border-color:{ACTUAL_COLOR};"></i>Actual price</span>
+  <span><i class="k-line k-dash" style="border-color:{CONE_COLOR};"></i>Middle simulated path</span>
+  <span><i class="k-box" style="background:{CONE_COLOR}; opacity:{1 - (1 - CONE_OUTER_OPACITY) * (1 - CONE_INNER_OPACITY):.2f};"></i>Half of the paths</span>
+  <span><i class="k-box" style="background:{CONE_COLOR}; opacity:{CONE_OUTER_OPACITY:.2f};"></i>90% of the paths</span>
+</div>
+"""
+
+
+def cone_table(cone: pd.DataFrame, spot: float, cur: str, unit: str) -> str:
+    """The fan in numbers at a few checkpoints: the same values the chart draws.
+
+    Returns an HTML table in the compact style of the low-risk lists.
+    """
+    cur = html.escape(cur)
+
+    def cell(*levels: float) -> str:
+        prices = " to ".join(f"{cur}{v:,.2f}" for v in levels)
+        # "+ 0.0" turns a rounded -0.0 into 0.0, so a flat path never reads "-0.0%"
+        moves = " to ".join(f"{round((v / spot - 1) * 100, 1) + 0.0:+.1f}%" for v in levels)
+        return f'<td>{prices}<div class="lr-sub">{moves}</div></td>'
+
+    rows = []
+    for d in CONE_CHECKPOINTS:
+        r = cone.iloc[min(d, len(cone) - 1)]
+        rows.append(
+            f"<tr><td>After {d} {unit}</td>{cell(r['p50'])}{cell(r['p25'], r['p75'])}{cell(r['p5'], r['p95'])}</tr>"
+        )
+    return (
+        '<div class="lr-wrap"><table class="lr-table"><thead><tr>'
+        "<th></th><th>Middle path</th><th>Half of the paths</th><th>90% of the paths</th>"
+        f"</tr></thead><tbody>{''.join(rows)}</tbody></table></div>"
+    )
+
+
+def render_cone(df: pd.DataFrame, signal: str, confidence: float, cur: str, unit: str) -> None:
+    """Draw the fan. It leans only when there is a BUY or SELL to lean on."""
+    spot = float(df["close"].iloc[-1])
+    daily_vol = float(df["vol_20"].iloc[-1]) / (252 ** 0.5)   # vol_20 is annualised
+    if not (daily_vol > 0):                                    # also catches NaN
+        st.caption("Not enough recent price history to simulate a range.")
+        return
+
+    direction = {"BUY": "long", "SELL": "short"}.get(signal, "flat")
+    if direction == "flat":
+        win = 0.5
+        lean = "No lean either way, because there is no BUY or SELL signal: this is only how far the price typically moves."
+    else:
+        win = signal_log.get_calibrated_win(confidence)
+        scored = signal_log.journal_stats()["scored"]
+        source = (
+            f"the back-tested rate, updated with {scored} live results" if scored
+            else "in back-tests; no live results have been recorded here yet"
+        )
+        lean = (
+            f"For the first {forecast.EDGE_HORIZON_DAYS} {unit} the paths lean "
+            f"{'up' if direction == 'long' else 'down'}, because signals this confident "
+            f"were right about {win * 100:.0f}% of the time ({source}). After that there is no lean."
+        )
+    cone = simulate_cone(spot, daily_vol, win, direction)
+
+    st.markdown(CONE_KEY_HTML, unsafe_allow_html=True)
+    st.altair_chart(cone_chart(df["close"].tail(60), cone, cur), use_container_width=True)
+    st.markdown(cone_table(cone, spot, cur, unit), unsafe_allow_html=True)
+    st.caption(
+        f"10,000 simulated price paths from the last close, sized to its recent swings "
+        f"(about {daily_vol * 100:.1f}% a day). {lean} A range of possibilities, not a prediction."
+    )
+
+
 # ─── Load ───
 with st.spinner(f"Loading {symbol}..."):
     try:
@@ -858,18 +720,20 @@ with st.spinner("Fetching Wall Street analyst consensus..."):
     analyst = load_analyst(symbol)
 
 with st.spinner("Running ML ensemble..."):
-    ml_sig = get_ml_signal(symbol, len(df))
+    macro_df = load_macro()
+    ml_sig = get_ml_signal(df, macro_df)
 
 with st.spinner(f"Verifying the model's track record on {symbol} (walk-forward backtest)..."):
-    edge = check_edge(symbol, len(df))
+    edge = check_edge(df, macro_df)
 
-<<<<<<< Updated upstream
 # ─── Compute ───
 trend_label, trend_emoji = compute_trend(df)
 signal, css, rationale = gated_signal(ml_sig, analyst, edge, trend_label)
 current_price = float(df["close"].iloc[-1])
 prev_price = float(df["close"].iloc[-2])
 day_chg = (current_price / prev_price - 1) * 100
+last_bar = df.index[-1]
+as_of = f"{last_bar:%a} {last_bar.day} {last_bar:%b %Y}"
 cur = currency_prefix(symbol, analyst)
 display_name = (analyst or {}).get("name") or symbol
 
@@ -880,353 +744,10 @@ st.markdown(
     <h3 style="margin-bottom:0;">{display_name} <span style="opacity:.6; font-size:.7em;">{symbol}</span></h3>
     <div style="font-size:34px; font-weight:800;">
         {cur}{current_price:,.2f}
-        <span class="{chg_cls}" style="font-size:20px;">{day_chg:+.2f}% today</span>
-=======
-@st.cache_data(show_spinner=False, ttl=CACHE_TTL_SECONDS)
-def cached_pooled_today(class_name: str, start_iso: str, ensemble_flag: bool) -> dict:
-    if ensemble_flag:
-        return class_xgb.predict_today_for_class_ensemble(class_name, start_iso)
-    return class_xgb.predict_today_for_class(class_name, start_iso)
-
-
-@st.cache_data(show_spinner=False, ttl=CACHE_TTL_SECONDS)
-def cached_pooled_walkforward(class_name: str, start_iso: str, ensemble_flag: bool) -> dict:
-    if ensemble_flag:
-        return class_xgb.predict_class_ensemble(
-            class_name, start_iso, horizon=10, train_size=750, step_size=60
-        )
-    return class_xgb.predict_class(
-        class_name, start_iso, horizon=10, train_size=750, step_size=60
-    )
-
-
-@st.cache_data(show_spinner=False, ttl=CACHE_TTL_SECONDS)
-def cached_per_symbol_today(sym: str, df_hash: int, ensemble_flag: bool) -> dict:
-    if ensemble_flag:
-        predictor = ml.EnsemblePredictor().fit(df)
-    else:
-        predictor = ml.XGBPredictor().fit(df)
-    sig = predictor.predict_now(df)
-    sig["importance"] = predictor.feature_importance().head(8).to_dict()
-    return sig
-
-
-@st.cache_data(show_spinner=False, ttl=CACHE_TTL_SECONDS)
-def cached_per_symbol_walkforward(sym: str, df_hash: int, ensemble_flag: bool) -> dict | None:
-    """Returns dict with keys 'metrics' (for backtest card) and 'proba' (pd.Series
-    of out-of-sample P(up), for calibration). None on failure."""
-    try:
-        if ensemble_flag:
-            wf = ml.EnsembleWalkForward()
-            proba = wf.fit_predict(df)
-            positions = ml.proba_to_positions(proba, wf.long_thresh, wf.short_thresh)
-            positions = positions.reindex(df.index, fill_value=0.0).fillna(0.0)
-        else:
-            wf = ml.WalkForwardModel()
-            proba = wf.fit_predict(df)
-            positions = ml.proba_to_positions(proba, wf.long_thresh, wf.short_thresh)
-            positions = positions.reindex(df.index, fill_value=0.0).fillna(0.0)
-        metrics = backtest.run(df, positions, fee_bps=1.0, slippage_bps=1.0).metrics
-        return {"metrics": metrics, "proba": proba}
-    except Exception:
-        return None
-
-
-# ─── Multi-horizon prediction helpers ───
-@st.cache_data(show_spinner=False, ttl=CACHE_TTL_SECONDS)
-def cached_pooled_today_horizon(class_name: str, start_iso: str, ensemble_flag: bool, horizon: int) -> dict:
-    if ensemble_flag:
-        return class_xgb.predict_today_for_class_ensemble(class_name, start_iso, horizon=horizon)
-    return class_xgb.predict_today_for_class(class_name, start_iso, horizon=horizon)
-
-
-@st.cache_data(show_spinner=False, ttl=CACHE_TTL_SECONDS)
-def cached_per_symbol_today_horizon(sym: str, df_hash: int, ensemble_flag: bool, horizon: int) -> dict:
-    if ensemble_flag:
-        predictor = ml.EnsemblePredictor(horizon=horizon).fit(df)
-    else:
-        predictor = ml.XGBPredictor(horizon=horizon).fit(df)
-    return predictor.predict_now(df)
-
-
-# ─── Today's signal (pooled if class benefits, else per-symbol) ───
-model_label = ""
-ensemble_suffix = " · 5-model ensemble" if use_ensemble else " · XGBoost"
-
-if use_pooled:
-    n_class_symbols = len(class_xgb.CLASSES[sym_class])
-    kind = "5-model ensemble" if use_ensemble else "XGBoost"
-    spinner_msg = (
-        f"Training pooled {kind} on {sym_class} class "
-        f"({n_class_symbols} symbols)..."
-    )
-    with st.spinner(spinner_msg):
-        try:
-            pool_results = cached_pooled_today(sym_class, start_date_iso, use_ensemble)
-            xgb_sig = pool_results.get(symbol)
-            if xgb_sig is None:
-                raise RuntimeError(f"{symbol} not in pooled predictions")
-            n_models = xgb_sig.get("n_models", 1)
-            model_label = (
-                f"class-pooled · {sym_class} ({xgb_sig['n_symbols_pooled']} symbols, "
-                f"{xgb_sig['n_training_rows']:,} pooled training rows){ensemble_suffix}"
-                + (f" — averaging {n_models} models" if use_ensemble else "")
-            )
-        except Exception as e:
-            st.warning(f"Pooled training failed ({e}); falling back to per-symbol path.")
-            use_pooled = False
-
-if not use_pooled:
-    kind = "5-model ensemble" if use_ensemble else "XGBoost"
-    msg = (
-        f"Training per-symbol {kind}..."
-        if sym_class is None
-        else f"Training per-symbol {kind} ({sym_class} class — pooling not beneficial)..."
-    )
-    with st.spinner(msg):
-        try:
-            xgb_sig = cached_per_symbol_today(symbol, len(df), use_ensemble)
-            base = (
-                "per-symbol (no asset-class match)"
-                if sym_class is None
-                else f"per-symbol (class={sym_class}, pooling not beneficial)"
-            )
-            model_label = base + ensemble_suffix
-        except Exception as e:
-            st.error(f"ML training failed: {e}")
-            st.stop()
-
-# ─── Compute trend + momentum scores from the already-loaded df ───
-tm_result = trend_momentum.analyze_from_frame(df, symbol=symbol)
-if tm_result is not None:
-    _trend_score = tm_result.trend_score
-    _momentum_score = tm_result.momentum_score
-    _swing_low_20d = float(df["low"].rolling(20).min().iloc[-1])
-    _swing_high_20d = float(df["high"].rolling(20).max().iloc[-1])
-else:
-    _trend_score = 0.0
-    _momentum_score = 0.0
-    _swing_low_20d = float("nan")
-    _swing_high_20d = float("nan")
-
-# ─── Rule-based strategies (secondary context) ───
-positions_by_strategy = {
-    "regime_breakout": strategies.regime_aware_breakout(df),
-    "rsi_meanrev": strategies.rsi_mean_reversion(df),
-    "ma_cross": strategies.ma_crossover(df),
-}
-current_calls = {name: int(p.iloc[-1]) for name, p in positions_by_strategy.items()}
-
-# Rule-based ensemble metrics (kept for the fallback branch only)
-ensemble_series = (
-    sum(positions_by_strategy.values())
-    .apply(lambda x: 1 if x > 0 else -1 if x < 0 else 0)
-)
-m = backtest.run(df, ensemble_series, fee_bps=1.0, slippage_bps=1.0).metrics
-
-# ─── XGB walk-forward → backtest metrics + calibration-fit data ───
-xgb_metrics = None
-wf_proba: pd.Series | None = None
-if use_pooled:
-    kind = "5-model ensemble" if use_ensemble else "XGBoost"
-    with st.spinner(f"Walk-forward backtesting pooled {kind} on {sym_class}..."):
-        try:
-            probas_by_sym = cached_pooled_walkforward(sym_class, start_date_iso, use_ensemble)
-            wf_proba = probas_by_sym.get(symbol)
-            if wf_proba is not None and not wf_proba.dropna().empty:
-                proba_aligned = wf_proba.reindex(df.index)
-                positions = pd.Series(0.0, index=df.index)
-                positions[proba_aligned > 0.55] = 1.0
-                positions[proba_aligned < 0.45] = -1.0
-                xgb_metrics = backtest.run(df, positions, fee_bps=1.0, slippage_bps=1.0).metrics
-        except Exception:
-            xgb_metrics = None
-else:
-    kind = "5-model ensemble" if use_ensemble else "XGBoost"
-    with st.spinner(f"Walk-forward backtesting per-symbol {kind}..."):
-        wf_result = cached_per_symbol_walkforward(symbol, len(df), use_ensemble)
-        if wf_result:
-            xgb_metrics = wf_result.get("metrics")
-            wf_proba = wf_result.get("proba")
-
-# ─── Fit isotonic calibration on the walk-forward predictions ───
-calibrator = None
-if wf_proba is not None and not wf_proba.dropna().empty:
-    try:
-        outcomes = calibration_mod.compute_outcomes(df["close"], horizon=10)
-        # Align indices
-        df_cal = pd.concat([wf_proba.rename("p"), outcomes.rename("y")], axis=1).dropna()
-        if len(df_cal) >= 30:
-            calibrator = calibration_mod.fit_calibration(df_cal["p"], df_cal["y"], n_bands=5)
-    except Exception:
-        calibrator = None
-
-raw_proba = float(xgb_sig["proba"])
-if calibrator is not None:
-    cal_proba = calibrator.calibrate(raw_proba)
-    hit_rate, hit_rate_n = calibrator.hit_rate_at(raw_proba)
-else:
-    cal_proba = None
-    hit_rate = None
-    hit_rate_n = None
-
-# ─── Earnings blackout check ───
-try:
-    earnings = events_mod.check_earnings_smart(symbol, blackout_window=5)
-except Exception:
-    earnings = events_mod.EarningsCheck(
-        has_date=False, earnings_date=None, trading_days_until=None,
-        in_blackout=False, blackout_window=5,
-    )
-
-# ─── Tier classification with all the upgrades ───
-trade_signal = signals_mod.classify_signal(
-    proba=raw_proba,
-    trend_score=_trend_score, momentum_score=_momentum_score,
-    adx=float(df["adx"].iloc[-1]) if "adx" in df.columns else float("nan"),
-    rsi=float(df["rsi_14"].iloc[-1]),
-    calibrated_proba=cal_proba,
-    empirical_hit_rate=hit_rate,
-    hit_rate_n_samples=hit_rate_n,
-    earnings_in_days=earnings.trading_days_until if earnings.has_date else None,
-    blackout_window=5,
-)
-xgb_call = trade_signal.direction  # -1, 0, +1
-# Keep legacy fields populated for the strategy-votes display
-xgb_sig["signal"] = {1: "long", -1: "short", 0: "flat"}[xgb_call]
-
-# XGB sole signal — rule votes are display-only.
-recommendation_call = xgb_call
-
-# ─── Header ───
-last_close = df["close"].iloc[-1]
-prev_close = df["close"].iloc[-2]
-last_date = df.index[-1].date()
-day_change_pct = (last_close / prev_close - 1) * 100
-current_regime = df["regime"].iloc[-1] or "unclassified"
-current_rsi = df["rsi_14"].iloc[-1]
-current_adx = df["adx"].iloc[-1]
-sma20 = df["close"].rolling(20).mean().iloc[-1]
-sma50 = df["close"].rolling(50).mean().iloc[-1]
-src_name = df.attrs.get("source", "?")
-
-st.markdown(
-    f"### {symbol} &nbsp;·&nbsp; ${last_close:,.2f} &nbsp;·&nbsp; "
-    f"{day_change_pct:+.2f}% &nbsp;·&nbsp; as of {last_date}",
-    unsafe_allow_html=True,
-)
-
-# ─── Live spot quote ───
-@st.cache_data(show_spinner=False, ttl=30)
-def cached_live_quote(sym: str, bucket: int) -> dict | None:
-    return live_quote_mod.get_live_quote(sym)
-
-import time as _time_mod
-live = cached_live_quote(symbol, int(_time_mod.time() // 30))
-
-if live and live["price"] > 0:
-    gap_pct = (live["price"] / last_close - 1) * 100
-    is_stale = abs(gap_pct) > 1.0
-    live_color = "#00E68A" if live["change_pct"] >= 0 else "#FF4757"
-    fetched_str = _time_mod.strftime("%H:%M:%S", _time_mod.localtime(live["timestamp"]))
-    stale_note = (
-        f"<span style='color:#FFD93D; margin-left:8px;'>price moved {gap_pct:+.1f}% since model input — signal may be stale</span>"
-        if is_stale else ""
-    )
-    st.markdown(
-        f"""
-        <div style="background:#1A1B24; border:1px solid #2A2B38; border-radius:8px;
-                    padding:10px 14px; margin:0 0 12px 0; font-size:12px;">
-            <span style="font-size:10px; color:#888; letter-spacing:1px;">LIVE</span>
-            &nbsp;<b style="font-size:18px; color:#fff;">${live['price']:,.2f}</b>
-            <span style="color:{live_color}; font-weight:600; margin-left:6px;">
-                {live['change']:+.2f} ({live['change_pct']:+.2f}%)
-            </span>
-            <span style="color:#666; margin-left:6px;">today · range ${live['day_low']:,.2f}–${live['day_high']:,.2f}</span>
-            <span style="color:#666; margin-left:8px; font-size:10px;">refreshed {fetched_str}</span>
-            {stale_note}
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-# ─── Big recommendation card (tiered classifier output) ───
-ts = trade_signal
-stars_filled = "★" * ts.conviction
-stars_empty = "★" * (5 - ts.conviction)
-reasoning_html = "".join(
-    f"<li style='margin:3px 0; color:#bbb; font-size:12px;'>{r}</li>"
-    for r in ts.reasoning
-)
-conf_str = f"{ts.confluence}"
-conf_color = {
-    "aligned": "#00E68A", "opposed": "#FF4757",
-    "mixed": "#FF9F43", "neutral": "#888",
-}.get(ts.confluence, "#888")
-
-# ─── Earnings warning banner (above the verdict card if blackout active) ───
-if ts.in_earnings_blackout and earnings.has_date:
-    st.markdown(
-        f"""
-        <div style="background:#FF475722; border:2px solid #FF4757;
-                    border-radius:8px; padding:12px 16px; margin:12px 0 -4px 0;">
-            <div style="font-size:11px; color:#FF4757; letter-spacing:1.5px; font-weight:700;">⚠ EARNINGS BLACKOUT</div>
-            <div style="font-size:13px; color:#fff; margin-top:4px;">
-                {symbol} reports earnings in <b>{earnings.trading_days_until} trading day{'s' if earnings.trading_days_until != 1 else ''}</b>
-                ({earnings.earnings_date.strftime('%b %d, %Y')}). The directional signal has been
-                <b>vetoed to FLAT</b> — technical models don't survive EPS surprises and gap risk
-                makes stops unreliable. Consider waiting until after the report.
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-# Compose the probability display (raw + calibrated when available)
-if ts.calibrated_proba is not None and abs(ts.calibrated_proba - ts.proba) > 0.02:
-    proba_html = (
-        f"P(up) raw <b>{ts.proba:.1%}</b> "
-        f"<span style='color:#FFD93D'>→ calibrated <b>{ts.calibrated_proba:.1%}</b></span>"
-    )
-else:
-    proba_html = f"P(up) <b>{ts.proba:.1%}</b>"
-
-# Hit-rate annotation
-hit_rate_html = ""
-if ts.empirical_hit_rate is not None and ts.hit_rate_n_samples and ts.hit_rate_n_samples >= 20:
-    hit_color = "#00E68A" if ts.empirical_hit_rate >= 0.55 else "#FF9F43" if ts.empirical_hit_rate >= 0.45 else "#FF4757"
-    hit_rate_html = (
-        f"<div style='text-align:center; font-size:11px; color:#888; margin-top:4px;'>"
-        f"historical hit rate at this confidence: "
-        f"<b style='color:{hit_color}'>{ts.empirical_hit_rate:.0%}</b> "
-        f"<span style='color:#666'>(n={ts.hit_rate_n_samples})</span>"
-        f"</div>"
-    )
-
-st.markdown(
-    f"""
-    <div style="background:{ts.color}22; border:2px solid {ts.color};
-                border-radius:12px; padding:22px; margin:16px 0;">
-        <div style="display:flex; justify-content:space-between; align-items:center;">
-            <div style="font-size:11px; color:#888; letter-spacing:1.5px;">10-DAY PREDICTION · TIER</div>
-            <div style="font-size:14px; color:{ts.color}; letter-spacing:1px;">
-                {stars_filled}<span style="color:#333">{stars_empty}</span>
-                <span style="color:#aaa; font-size:11px; margin-left:6px;">conviction {ts.conviction}/5</span>
-            </div>
-        </div>
-        <div style="font-size:38px; font-weight:700; color:{ts.color}; margin:6px 0; text-align:center;">{ts.label}</div>
-        <div style="text-align:center; font-size:13px; color:#aaa;">
-            {proba_html}
-            &nbsp;·&nbsp; trend <b>{ts.trend_score:+.2f}</b>
-            &nbsp;·&nbsp; momentum <b>{ts.momentum_score:+.2f}</b>
-            &nbsp;·&nbsp; confluence <b style="color:{conf_color};">{conf_str}</b>
-        </div>
-        {hit_rate_html}
-        <ul style="margin:14px 0 4px 0; padding-left:22px;">
-            {reasoning_html}
-        </ul>
-        <div style="font-size:10px; color:#666; margin-top:8px; text-align:right;">{model_label}</div>
->>>>>>> Stashed changes
+        <span class="{chg_cls}" style="font-size:20px;">{day_chg:+.2f}%</span>
+    </div>
+    <div style="font-size:13px; opacity:.65; margin-bottom:6px;">
+        Close on {as_of} · daily prices, not a live quote
     </div>
     """,
     unsafe_allow_html=True,
@@ -1302,6 +823,19 @@ if edge is not None:
         f"{edge['trades']} trades · {edge['total_return']*100:+.1f}% return · {verdict}"
     )
 
+# ─── Probability cone ───
+cone_unit = "days" if trades_at_weekends(df.index) else "trading days"
+cone_args = (df, signal, float(ml_sig.get("confidence", 0.0)), cur, cone_unit)
+try:
+    if signal in ("BUY", "SELL"):
+        st.markdown(f"**Where the price could go: next {CONE_SESSIONS} {cone_unit}**")
+        render_cone(*cone_args)
+    else:
+        with st.expander(f"Typical price range over the next {CONE_SESSIONS} {cone_unit}"):
+            render_cone(*cone_args)
+except Exception as e:
+    st.caption(f"Could not draw the price-range chart: {e}")
+
 # ─── 3. Wall Street target with Yahoo-style rating gauge ───
 if analyst and analyst.get("mean_target"):
     mean = analyst["mean_target"]
@@ -1323,164 +857,8 @@ if analyst and analyst.get("mean_target"):
             <div class="gauge-labels">
               <span>Strong Buy</span><span>Buy</span><span>Hold</span><span>Sell</span><span>Strong Sell</span>
             </div>
-<<<<<<< Updated upstream
           </div>
         """
-=======
-            """,
-            unsafe_allow_html=True,
-        )
-
-# ─── Persist this signal to the JSONL log (deduped per symbol/date/tier/conviction) ───
-try:
-    sizing_obj = sizing if (xgb_call != 0 and 'sizing' in locals() and sizing is not None) else None
-    _written = signal_log_mod.log_signal(
-        symbol=symbol,
-        entry_date=last_date,
-        entry_price=float(last_close),
-        trade_signal=ts,
-        sizing=sizing_obj,
-        horizon_days=10,
-        model_kind=model_label,
-    )
-except Exception as _e:
-    # Logging must never break the app
-    pass
-
-# ─── Longer-horizon predictions (30d + 60d) ───
-st.subheader("Longer horizons")
-horizon_sigs: dict[int, dict | None] = {}
-for h in (30, 60):
-    try:
-        if use_pooled:
-            with st.spinner(f"Training {h}-day model..."):
-                pool_h = cached_pooled_today_horizon(sym_class, start_date_iso, use_ensemble, h)
-                raw = pool_h.get(symbol)
-        else:
-            with st.spinner(f"Training {h}-day model..."):
-                raw = cached_per_symbol_today_horizon(symbol, len(df), use_ensemble, h)
-        horizon_sigs[h] = apply_confidence_filter(raw) if raw else None
-    except Exception as e:
-        horizon_sigs[h] = {"error": str(e)}
-
-hcols = st.columns(2)
-for col, h in zip(hcols, (30, 60)):
-    sig = horizon_sigs.get(h)
-    if sig is None or "error" in (sig or {}):
-        err = (sig or {}).get("error", "no result")
-        col.markdown(
-            f"""
-            <div style="background:#1A1B24; border:1px solid #2A2B38; border-radius:8px; padding:14px;">
-                <div style="font-size:11px; color:#888; letter-spacing:1px;">{h}-DAY PREDICTION</div>
-                <div style="font-size:13px; color:#FF9F43; margin-top:8px;">unavailable</div>
-                <div style="font-size:10px; color:#666; margin-top:4px;">{err[:80]}</div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-        continue
-    h_call = {"long": 1, "short": -1, "flat": 0}[sig["signal"]]
-    h_label = {1: "BUY LONG", -1: "SELL SHORT", 0: "STAY FLAT"}[h_call]
-    h_color = {1: "#00E68A", -1: "#FF4757", 0: "#FF9F43"}[h_call]
-    h_filtered = ""
-    if sig.get("filtered"):
-        raw_dir = sig.get("signal_raw", "?").upper()
-        h_filtered = f"<div style='font-size:10px; color:#FFD93D; margin-top:4px;'>filtered: leaned {raw_dir}, conf below 15%</div>"
-    col.markdown(
-        f"""
-        <div style="background:{h_color}22; border:1px solid {h_color};
-                    border-radius:8px; padding:14px; text-align:center;">
-            <div style="font-size:11px; color:#888; letter-spacing:1px;">{h}-DAY PREDICTION</div>
-            <div style="font-size:24px; font-weight:600; color:{h_color}; margin:6px 0;">{h_label}</div>
-            <div style="font-size:12px; color:#aaa;">
-                P(up) <b>{sig['proba']:.1%}</b> &nbsp;·&nbsp; conf <b>{sig['confidence']:.0%}</b>
-            </div>
-            {h_filtered}
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-st.caption("Signals require ≥75% confidence to act on (P(up) > 0.875 or < 0.125). At this threshold, FLAT is the most common outcome. 30/60-day use the same model architecture but weren't separately tuned/backtested — 10-day is the primary signal.")
-
-# ─── Per-strategy votes ───
-st.subheader("Strategy votes")
-all_calls = {"xgb (ML)": xgb_call, **current_calls}
-strat_cols = st.columns(len(all_calls))
-for col, (name, call) in zip(strat_cols, all_calls.items()):
-    label = {1: "LONG", -1: "SHORT", 0: "FLAT"}[call]
-    color = {1: "#00E68A", -1: "#FF4757", 0: "#FF9F43"}[call]
-    is_ml = name.startswith("xgb")
-    border_extra = "; box-shadow:0 0 0 1px " + color + "88" if is_ml else ""
-    col.markdown(
-        f"""
-        <div style="background:{color}15; border:1px solid {color}55; border-radius:8px;
-                    padding:14px; text-align:center{border_extra}">
-            <div style="font-size:11px; color:#888; letter-spacing:0.5px;">{name}</div>
-            <div style="font-size:22px; font-weight:600; color:{color}; margin-top:4px;">{label}</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-# ─── Context ───
-st.subheader("Context")
-ctx = st.columns(4)
-ctx[0].metric("Regime", current_regime.replace("_", " "),
-              help="trending_up/down · ranging · volatile_crash")
-rsi_label = "overbought" if current_rsi > 70 else "oversold" if current_rsi < 30 else "neutral"
-ctx[1].metric("RSI", f"{current_rsi:.0f}", rsi_label,
-              help="<30 oversold · >70 overbought")
-ctx[2].metric("vs 20d MA", f"{(last_close/sma20 - 1)*100:+.1f}%",
-              help="distance from 20-day moving average")
-ctx[3].metric("ADX", f"{current_adx:.0f}", "trending" if current_adx > 25 else "ranging",
-              help=">25 = trending · <20 = ranging")
-
-# ─── Options ───
-st.subheader("Options play")
-
-@st.cache_data(show_spinner=False, ttl=CACHE_TTL_SECONDS)
-def cached_options_suggest(sym: str, data_hash: int, signal: str, conf: float, spot: float, hist_vol: float) -> dict:
-    return options.suggest_strategy(
-        symbol=sym, spot=spot, signal=signal, confidence=conf,
-        horizon_days=10, historical_vol=hist_vol,
-    )
-
-historical_vol = float(df["vol_20"].iloc[-1])
-if pd.isna(historical_vol) or historical_vol <= 0:
-    historical_vol = 0.20
-
-with st.spinner("Fetching options chain & sizing strategy..."):
-    try:
-        opt_result = cached_options_suggest(
-            symbol, len(df), xgb_sig["signal"],
-            float(xgb_sig["confidence"]), float(last_close), historical_vol,
-        )
-    except Exception as e:
-        st.warning(f"Options suggestion failed: {e}")
-        opt_result = None
-
-if opt_result is not None:
-    strat = opt_result["strategy"]
-    is_credit = strat.net_debit < 0
-    cost_label = (
-        f"Collect ${-strat.net_debit:.2f}/share" if is_credit
-        else f"Pay ${strat.net_debit:.2f}/share"
-    )
-
-    if is_credit:
-        strat_color = "#4FACFE"
-    elif xgb_call > 0:
-        strat_color = "#00E68A"
-    elif xgb_call < 0:
-        strat_color = "#FF4757"
-    else:
-        strat_color = "#FF9F43"
-
-    iv_pct = (opt_result["iv_used"] or 0) * 100
-    em_pct = opt_result["expected_move_pct"]
-    exp_label = opt_result["expiration"] or "no listed expirations"
->>>>>>> Stashed changes
 
     st.markdown(
         f"""
@@ -1508,128 +886,22 @@ if opt_result is not None:
         unsafe_allow_html=True,
     )
 else:
+    no_target = (
+        "Could not load the analyst view just now. It is tried again each time the page loads."
+        if analyst is None
+        else "No analyst coverage for this symbol (common for crypto / ETFs / indexes)"
+    )
     st.markdown(
-        """
+        f"""
         <div class="big-card hold">
           <div class="stat-lbl">Wall Street Target</div>
           <div class="big-signal">n/a</div>
-          <div class="big-caption">No analyst coverage for this symbol (common for crypto / ETFs / indexes)</div>
+          <div class="big-caption">{no_target}</div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-<<<<<<< Updated upstream
-=======
-    cost_cols = st.columns(4)
-    cost_cols[0].metric("Cost", cost_label, help="× 100 = per contract")
-    if strat.max_profit == float("inf"):
-        cost_cols[1].metric("Max profit", "unlimited")
-    else:
-        cost_cols[1].metric("Max profit", f"${strat.max_profit:.2f}/sh",
-                            help=f"${strat.max_profit*100:.0f} per contract")
-    cost_cols[2].metric("Max loss", f"${strat.max_loss:.2f}/sh",
-                        help=f"${strat.max_loss*100:.0f} per contract")
-    if len(strat.breakevens) == 1:
-        delta_be = (strat.breakevens[0] / last_close - 1) * 100
-        cost_cols[3].metric("Breakeven", f"${strat.breakevens[0]:.2f}", f"{delta_be:+.1f}%")
-    elif len(strat.breakevens) == 2:
-        cost_cols[3].metric("Profit zone", f"${strat.breakevens[0]:.0f}–${strat.breakevens[1]:.0f}")
-
-    legs_str = " · ".join(
-        f"**{('BUY' if l.side == 'buy' else 'SELL')}** ${l.strike:.2f} {l.type[0].upper()} @ ${l.premium:.2f}"
-        for l in strat.legs
-    )
-    st.markdown(legs_str)
-
-    payoff_df = options.payoff_diagram(strat, last_close)
-    st.line_chart(payoff_df, height=200, use_container_width=True)
-
-    for w in opt_result.get("warnings", []):
-        st.warning(w)
-
-    with st.expander("Greeks (primary leg)"):
-        primary = strat.legs[0]
-        T_years = strat.days_to_expiry / 365
-        greeks = options.bs_greeks(
-            S=last_close, K=primary.strike, T=T_years,
-            r=options.DEFAULT_RISK_FREE_RATE,
-            sigma=opt_result["iv_used"] or historical_vol,
-            option_type=primary.type,
-        )
-        gcols = st.columns(5)
-        gcols[0].metric("Δ", f"{greeks['delta']:+.3f}", help="per $1 underlying move")
-        gcols[1].metric("Γ", f"{greeks['gamma']:.4f}", help="Δ change per $1")
-        gcols[2].metric("Θ/d", f"${greeks['theta']:.3f}", help="daily decay")
-        gcols[3].metric("V/1%", f"${greeks['vega']:.3f}", help="per 1pp IV")
-        gcols[4].metric("ρ/1%", f"${greeks['rho']:.4f}", help="per 1pp rate")
-else:
-    st.info("No options chain (e.g. crypto). Spot signal still valid.")
-
-# ─── Historical performance ───
-st.subheader("Backtest")
-if xgb_metrics is not None and xgb_metrics["trades"] > 0:
-    bcols = st.columns(4)
-    win_pct = xgb_metrics["win_rate"] * 100
-    win_color = "normal" if win_pct >= 50 else "inverse"
-    bcols[0].metric("Win rate", f"{win_pct:.1f}%", f"{int(xgb_metrics['trades'])} trades",
-                    delta_color=win_color)
-    bcols[1].metric("Total return", f"{xgb_metrics['total_return']*100:+.1f}%")
-    bcols[2].metric("Sharpe", f"{xgb_metrics['sharpe']:.2f}")
-    bcols[3].metric("Max DD", f"{xgb_metrics['max_dd']*100:.1f}%")
-else:
-    st.warning(f"Backtest unavailable — falling back to rules: {int(m['trades'])} trades, {m['win_rate']*100:.0f}% win.")
-
-# ─── Probability cone (Monte Carlo forecast) ───
-st.subheader("Probability cone — 30 days ahead")
-
-@st.cache_data(show_spinner=False, ttl=CACHE_TTL_SECONDS)
-def cached_cone(sym: str, signal: str, conf_rounded: float, df_hash: int) -> tuple:
-    # Raise on failure (exceptions are NOT cached — a transient error won't
-    # pin a None for the whole TTL). Return PNG bytes, not a path, so a
-    # later overwrite of the file can't corrupt what this cache serves.
-    import forecast
-    cone, summary, png = forecast.forecast_ticker(sym, signal, conf_rounded)
-    return summary, Path(png).read_bytes()
-
-try:
-    cone_result = cached_cone(symbol, xgb_sig["signal"], round(float(xgb_sig["confidence"]), 2), len(df))
-except Exception:
-    cone_result = None
-if cone_result:
-    cone_summary_d, cone_png = cone_result
-    st.image(cone_png, use_container_width=True)
-    st.caption(
-        f"10,000 simulated paths · drift tilted by the live-calibrated edge · "
-        f"median at day 10: {cone_summary_d['median_pct']:+.1f}% · "
-        f"90% of simulations land between {cone_summary_d['p5_pct']:+.1f}% and {cone_summary_d['p95_pct']:+.1f}%. "
-        f"This is a probability distribution, not a prediction."
-    )
-
-    # Live calibration state (the self-improvement loop)
-    try:
-        import signal_log
-        jstats = signal_log.journal_stats()
-        if jstats["total_signals"] > 0:
-            live_wr = (
-                f"{jstats['live_win_rate']*100:.1f}% on {jstats['scored']} scored"
-                if jstats["live_win_rate"] is not None else f"accumulating ({jstats['open']} open)"
-            )
-            st.caption(
-                f"Self-calibration journal: {jstats['total_signals']} signals logged · live win rate: {live_wr} · "
-                f"win-rate estimates auto-update as signals mature."
-            )
-    except Exception:
-        pass
-
-# ─── Feature importance ───
-with st.expander("Feature importance"):
-    importance = xgb_sig.get("importance", {})
-    if importance:
-        imp_df = pd.DataFrame([{"Feature": k, "Importance": v} for k, v in importance.items()])
-        st.bar_chart(imp_df.set_index("Feature"), horizontal=True)
-
->>>>>>> Stashed changes
 st.caption(
     "BUY/SELL only fires when ALL gates pass: model confidence ≥25%, verified historical "
     "edge on this exact symbol (≥55% win rate, positive Sharpe), trend alignment, and "

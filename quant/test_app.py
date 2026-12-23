@@ -1,0 +1,291 @@
+"""Offline tests for app.py — the page follows its data, and the probability cone.
+
+app.py is run headless through Streamlit's AppTest. Prices, the analyst view
+and the slow models are replaced by fakes, so there is no network and each
+page load takes well under a second.
+
+Run:
+    python test_app.py        (or: pytest test_app.py)
+"""
+from __future__ import annotations
+
+import sys
+import tempfile
+from contextlib import ExitStack, contextmanager
+from datetime import date
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import numpy as np
+import pandas as pd
+import streamlit as st
+from streamlit.testing.v1 import AppTest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import backtest
+import forecast
+import ml
+import regime
+import signal_log
+from data import analyst as analyst_src
+from data import macro as macro_src
+from data import sources
+
+APP = Path(__file__).resolve().parent / "app.py"
+RANGE_EXPANDER = "Typical price range over the next 30 {unit}"
+
+
+# ─── Fakes ──────────────────────────────────────────────────────────────
+def make_bars(n: int = 700, end: str = "2026-12-18", every_day: bool = False, seed: int = 3) -> pd.DataFrame:
+    """OHLCV that hovers around 100 without drifting."""
+    idx = pd.date_range(end=end, periods=n, freq="D" if every_day else "B", tz="UTC", name="date")
+    rng = np.random.default_rng(seed)
+    close = 100.0 * (1.0 + 0.004 * rng.standard_normal(n))
+    return pd.DataFrame({
+        "open": np.r_[close[0], close[:-1]],
+        "high": close * 1.003,
+        "low": close * 0.997,
+        "close": close,
+        "volume": 1_000_000.0 + 50_000.0 * rng.standard_normal(n),
+    }, index=idx)
+
+
+def next_day(bars: pd.DataFrame, close: float) -> pd.DataFrame:
+    """The same history with one more session on the end."""
+    day = bars.index[-1] + pd.offsets.BDay(1)
+    row = pd.DataFrame(
+        {"open": close, "high": close * 1.003, "low": close * 0.997, "close": close, "volume": 1_000_000.0},
+        index=pd.DatetimeIndex([day], name="date"),
+    )
+    return pd.concat([bars, row])
+
+
+def analyst_view(upside_pct: float = 20.0) -> analyst_src.AnalystView:
+    target = 100.0 * (1 + upside_pct / 100)
+    return analyst_src.AnalystView(
+        mean_target=target, high_target=target * 1.2, low_target=target * 0.8, num_analysts=12,
+        recommendation="buy", current_price=100.0, upside_pct=upside_pct,
+        name="Test Corp", currency="USD", rec_mean=2.0,
+    )
+
+
+class FakePredictor:
+    """Stands in for ml.EnsemblePredictor: answers with a set probability and counts fits."""
+    proba = 0.5
+    fits = 0
+
+    def __init__(self, horizon: int = 10):
+        self.horizon = horizon
+
+    def fit(self, df, macro_df=None):
+        type(self).fits += 1
+        return self
+
+    def predict_now(self, df, macro_df=None) -> dict:
+        p = type(self).proba
+        signal = "long" if p > 0.55 else "short" if p < 0.45 else "flat"
+        return {"proba": p, "signal": signal, "confidence": abs(p - 0.5) * 2, "as_of": df.index[-1]}
+
+
+class FakeWalkForward:
+    """Stands in for ml.EnsembleWalkForward and counts runs; backtest.run is faked alongside."""
+    runs = 0
+
+    def __init__(self, **_):
+        pass
+
+    def positions(self, df, macro_df=None) -> pd.Series:
+        type(self).runs += 1
+        return pd.Series(0.0, index=df.index)
+
+
+PROVEN_EDGE = SimpleNamespace(metrics={"win_rate": 0.60, "sharpe": 1.0, "trades": 40, "total_return": 0.25})
+
+
+@contextmanager
+def fake_world(bars: pd.DataFrame | None, proba: float = 0.5, analyst=analyst_view()):
+    """Patch everything app.py reaches outside itself. Yields a dict whose
+    "bars" and "analyst" entries can be swapped between page loads.
+
+    With bars=None the real sources.get_bars is left in place, for tests that
+    fake the download underneath it instead.
+    """
+    world = {"bars": bars, "analyst": analyst}
+    FakePredictor.proba, FakePredictor.fits, FakeWalkForward.runs = proba, 0, 0
+    st.cache_data.clear()
+    with ExitStack() as stack, tempfile.TemporaryDirectory() as tmp:
+        patch = lambda obj, name, new: stack.enter_context(mock.patch.object(obj, name, new))
+        if bars is not None:
+            patch(sources, "get_bars", lambda *a, **k: world["bars"].copy())
+        patch(macro_src, "get_vix", lambda *a, **k: pd.DataFrame(columns=["vix_level", "vix_change"]))
+        # The trend classifier is not under test; a fixed calm regime keeps its veto out of the way.
+        patch(regime, "label", lambda df: df.assign(regime="ranging"))
+        patch(analyst_src, "get_analyst_view", lambda sym: world["analyst"])
+        patch(ml, "EnsemblePredictor", FakePredictor)
+        patch(ml, "EnsembleWalkForward", FakeWalkForward)
+        patch(backtest, "run", lambda *a, **k: PROVEN_EDGE)
+        # An empty journal: the win rate comes from signal_log's built-in priors.
+        patch(signal_log, "CALIBRATION_JSON", Path(tmp) / "calibration.json")
+        patch(signal_log, "SIGNALS_CSV", Path(tmp) / "signals.csv")
+        yield world
+
+
+def load_page(symbol: str = "TEST") -> AppTest:
+    at = AppTest.from_file(str(APP), default_timeout=60)
+    at.session_state["sym_input"] = symbol
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    return at
+
+
+def page_text(at: AppTest) -> str:
+    return "\n".join(el.value for el in [*at.markdown, *at.caption])
+
+
+def expander_labels(at: AppTest) -> list[str]:
+    return [e.label for e in at.expander]
+
+
+# ─── The page follows its data ──────────────────────────────────────────
+def test_new_prices_replace_the_old_ones_and_are_rescored():
+    """The bug this guards against: a symbol's first load used to be kept
+    until the server restarted, however many days of prices arrived."""
+    monday = make_bars()
+    with fake_world(monday) as world:
+        text = page_text(load_page())
+        assert f"${monday['close'].iloc[-1]:,.2f}" in text
+        assert "Close on Fri 18 Dec 2026" in text
+        assert (FakePredictor.fits, FakeWalkForward.runs) == (3, 1)   # three horizons, one backtest
+
+        load_page()                                                    # same data: nothing is recomputed
+        assert (FakePredictor.fits, FakeWalkForward.runs) == (3, 1)
+
+        world["bars"] = next_day(monday, close=123.45)
+        text = page_text(load_page())
+        assert "$123.45" in text and "Close on Mon 21 Dec 2026" in text
+        assert (FakePredictor.fits, FakeWalkForward.runs) == (6, 2)   # new data: scored again
+
+
+def test_a_new_day_brings_new_prices_through_the_file_cache():
+    """End to end with the real per-day price files: one download a day, and
+    the next day's page shows the next day's close."""
+    history = make_bars(end="2026-12-22")
+    downloads = []
+
+    def download(symbol, start, end, timeframe="1Day"):
+        downloads.append(end)
+        return history[history.index < pd.Timestamp(end, tz="UTC")].copy()   # Yahoo's `end` is exclusive
+
+    with fake_world(bars=None), tempfile.TemporaryDirectory() as tmp, \
+            mock.patch.object(sources, "CACHE_DIR", Path(tmp)), \
+            mock.patch.object(sources, "_fetch_yfinance", download):
+        with mock.patch.object(sources, "today_utc", lambda: date(2026, 12, 22)):
+            assert "Close on Mon 21 Dec 2026" in page_text(load_page("0001.HK"))
+            load_page("0001.HK")
+            assert downloads == ["2026-12-22"]                  # second load read the day's file
+            assert FakeWalkForward.runs == 1
+        with mock.patch.object(sources, "today_utc", lambda: date(2026, 12, 23)):
+            assert "Close on Tue 22 Dec 2026" in page_text(load_page("0001.HK"))
+            assert downloads == ["2026-12-22", "2026-12-23"]
+            assert FakeWalkForward.runs == 2                    # and the new prices were scored
+
+
+def test_failed_analyst_lookup_is_tried_again_on_the_next_load():
+    with fake_world(make_bars(), analyst=None) as world:
+        text = page_text(load_page())
+        assert "Could not load the analyst view" in text and "Test Corp" not in text
+
+        world["analyst"] = analyst_view()
+        text = page_text(load_page())
+        assert "Wall Street Target (12-month)" in text and "Test Corp" in text
+
+
+def test_empty_reply_from_yahoo_counts_as_a_failed_analyst_lookup():
+    """Yahoo answers a refused request with an empty body, not an error."""
+    with mock.patch("yfinance.Ticker", return_value=SimpleNamespace(info={})):
+        assert analyst_src.get_analyst_view("AAPL") is None
+    uncovered = {"shortName": "Bitcoin USD", "regularMarketPrice": 47983.5}
+    with mock.patch("yfinance.Ticker", return_value=SimpleNamespace(info=uncovered)):
+        view = analyst_src.get_analyst_view("BTC-USD")
+    assert view is not None and view.mean_target is None and view.name == "Bitcoin USD"
+
+
+def test_latest_row_without_prices_is_not_a_bar():
+    """Yahoo lists the newest session before it has prices for it."""
+    bars = make_bars(n=30)
+    placeholder = next_day(bars, close=float("nan"))
+    assert placeholder["close"].isna().iloc[-1]
+    with tempfile.TemporaryDirectory() as tmp, \
+            mock.patch.object(sources, "CACHE_DIR", Path(tmp)), \
+            mock.patch.object(sources, "_fetch_yfinance", lambda *a, **k: placeholder.copy()):
+        fresh = sources.get_bars("0001.HK", "2026-01-01", "2026-12-22")
+        assert fresh.index[-1] == bars.index[-1] and not fresh.isna().any().any()
+
+        # A file saved before this rule existed still has the empty row in it.
+        placeholder.to_parquet(sources._cache_path("0002.HK", "2026-01-01", "2026-12-22", "1Day"))
+        cached = sources.get_bars("0002.HK", "2026-01-01", "2026-12-22")
+        assert cached.index[-1] == bars.index[-1] and not cached.isna().any().any()
+
+
+# ─── Probability cone ───────────────────────────────────────────────────
+def test_buy_draws_the_cone_leaning_up():
+    with fake_world(make_bars(), proba=0.8, analyst=analyst_view(+20.0)):
+        at = load_page()
+    text = page_text(at)
+    assert '<div class="big-signal">BUY</div>' in text
+    assert "Where the price could go: next 30 trading days" in text
+    assert RANGE_EXPANDER.format(unit="trading days") not in expander_labels(at)   # shown outright
+    assert "the paths lean up" in text and "After 10 trading days" in text
+    assert "right about 62% of the time (in back-tests" in text                   # the prior for 60% confidence
+
+
+def test_sell_draws_the_cone_leaning_down():
+    with fake_world(make_bars(), proba=0.2, analyst=analyst_view(-20.0)):
+        text = page_text(load_page())
+    assert '<div class="big-signal">SELL</div>' in text
+    assert "the paths lean down" in text
+
+
+def test_hold_keeps_an_unleaning_range_in_an_expander():
+    with fake_world(make_bars(), proba=0.5):
+        at = load_page()
+    text = page_text(at)
+    assert '<div class="big-signal">HOLD</div>' in text
+    assert RANGE_EXPANDER.format(unit="trading days") in expander_labels(at)
+    assert "No lean either way" in text and "lean up" not in text and "lean down" not in text
+
+
+def test_symbols_that_trade_at_weekends_count_calendar_days():
+    with fake_world(make_bars(every_day=True), proba=0.5):
+        at = load_page("BTC-USD")
+    assert RANGE_EXPANDER.format(unit="days") in expander_labels(at)
+    assert "After 10 days" in page_text(at)
+
+
+def test_cone_lean_matches_the_win_rate():
+    """The share of simulated paths that are up after the edge horizon is the win rate."""
+    spot, days = 100.0, forecast.EDGE_HORIZON_DAYS
+    up = forecast.simulate_cone(spot, 0.015, 0.60, "long", days=days)
+    down = forecast.simulate_cone(spot, 0.015, 0.60, "short", days=days)
+    flat = forecast.simulate_cone(spot, 0.015, 0.60, "flat", days=days)
+    assert up["p50"].iloc[-1] > spot > down["p50"].iloc[-1]
+    assert abs(flat["p50"].iloc[-1] / spot - 1) < 0.002
+    for cone in (up, down, flat):
+        row = cone.iloc[-1]
+        assert row["p5"] < row["p25"] < row["p50"] < row["p75"] < row["p95"]
+
+
+if __name__ == "__main__":
+    failed = 0
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            try:
+                fn()
+                print(f"  ok    {name}")
+            except Exception as e:  # noqa: BLE001 - report every failure, then exit non-zero
+                failed += 1
+                print(f"  FAIL  {name}: {type(e).__name__}: {e}")
+    print(f"\n{'all passed' if not failed else f'{failed} failed'}")
+    sys.exit(1 if failed else 0)

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import httpx
@@ -23,9 +23,25 @@ CACHE_DIR = Path(__file__).resolve().parent.parent / "cache"
 CACHE_DIR.mkdir(exist_ok=True)
 
 
+def today_utc() -> date:
+    """The day the per-day cache files are named by."""
+    return datetime.now(timezone.utc).date()
+
+
 def _cache_path(symbol: str, start: str, end: str, timeframe: str) -> Path:
     safe = symbol.upper().replace("/", "_")
     return CACHE_DIR / f"{safe}_{timeframe}_{start}_{end}.parquet"
+
+
+def _drop_unpriced(df: pd.DataFrame) -> pd.DataFrame:
+    """Drop rows that have no prices.
+
+    Yahoo adds a row for the latest session before it has prices for it (only
+    a volume). Such a row is not a bar: left in, the "latest close" is NaN.
+    """
+    if df.empty:
+        return df
+    return df.dropna(subset=["open", "high", "low", "close"])
 
 
 def _fetch_alpaca(symbol: str, start: str, end: str, timeframe: str = "1Day") -> pd.DataFrame:
@@ -123,12 +139,12 @@ def get_bars(
     keys aren't configured). `start`/`end` are YYYY-MM-DD strings.
     """
     if end is None:
-        end = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        end = today_utc().isoformat()
 
     cache_file = _cache_path(symbol, start, end, timeframe)
     if use_cache and cache_file.exists():
         logger.info("Cache hit: %s", cache_file.name)
-        return pd.read_parquet(cache_file)
+        return _drop_unpriced(pd.read_parquet(cache_file))
 
     if prefer == "auto":
         sym_u = symbol.upper()
@@ -162,6 +178,7 @@ def get_bars(
             else:
                 raise ValueError(f"Unknown source: {src}")
 
+            df = _drop_unpriced(df)
             if not df.empty:
                 source_used = src
                 break

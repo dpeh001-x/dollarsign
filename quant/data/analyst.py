@@ -66,6 +66,14 @@ def get_analyst_view(symbol: str) -> AnalystView | None:
     n = info.get("numberOfAnalystOpinions") or 0
     rec = info.get("recommendationKey")
     price = info.get("currentPrice") or info.get("regularMarketPrice") or info.get("previousClose")
+    name = info.get("shortName") or info.get("longName")
+
+    # Yahoo answers a refused request (rate limit, expired session) with an
+    # empty reply, not an error. Every real symbol has at least a name or a
+    # price, so having neither means the lookup failed, not "no coverage".
+    if not name and not price:
+        logger.warning("analyst fetch returned nothing for %s", symbol)
+        return None
 
     upside = None
     if mean is not None and price:
@@ -84,7 +92,7 @@ def get_analyst_view(symbol: str) -> AnalystView | None:
         recommendation=str(rec) if rec else None,
         current_price=float(price) if price else None,
         upside_pct=upside,
-        name=info.get("shortName") or info.get("longName"),
+        name=name,
         currency=info.get("currency"),
         rec_mean=float(rec_mean) if rec_mean is not None else None,
     )
