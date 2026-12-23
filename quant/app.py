@@ -13,11 +13,16 @@ Shows three things:
   2. Buy / Sell / Hold (ML model, gated by verified edge + trend + analysts)
   3. Target price (Wall Street analyst consensus with gauge)
 
+Plus a "Find low-risk stocks" panel (lowrisk.py): ranks the S&P 500 or the
+Hang Seng by how steady each stock has been, and separates the safe names
+that are fairly priced from the ones that are expensive right now.
+
 Run with:
     streamlit run app.py
 """
 from __future__ import annotations
 
+import html
 import sys
 import warnings
 from datetime import date, timedelta
@@ -38,6 +43,7 @@ import indicators
 import regime
 import ml
 import backtest
+import lowrisk
 
 st.set_page_config(page_title="Long or Short?", page_icon="$", layout="centered")
 
@@ -74,6 +80,27 @@ st.markdown(
         display: flex; justify-content: space-between;
         font-size: 10px; opacity: 0.6; margin-top: 6px;
         text-transform: uppercase; letter-spacing: 0.5px;
+    }
+    .lr-wrap { overflow-x: auto; margin: 2px 0 12px 0; }
+    .lr-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    .lr-table th, .lr-table td {
+        border: none !important; border-bottom: 1px solid rgba(128,128,128,.22) !important;
+        padding: 8px 8px; text-align: right; white-space: nowrap; vertical-align: top;
+        font-variant-numeric: tabular-nums;
+    }
+    .lr-table th {
+        font-size: 11px; font-weight: 600; opacity: 0.7;
+        text-transform: uppercase; letter-spacing: 0.5px;
+    }
+    .lr-table th[title] { cursor: help; }
+    .lr-table th:first-child, .lr-table td:first-child { text-align: left; white-space: normal; }
+    .lr-sub { font-size: 12px; opacity: 0.65; }
+    .lr-bench td { opacity: 0.7; border-bottom: none !important; padding-top: 6px; padding-bottom: 2px; }
+    @media (max-width: 640px) {   /* phones: fit six columns without sideways scrolling */
+        .lr-table { font-size: 12px; }
+        .lr-table th, .lr-table td { padding: 6px 3px; }
+        .lr-table th { font-size: 9px; letter-spacing: 0; white-space: normal; }
+        .lr-sub { font-size: 11px; }
     }
     </style>
     """,
@@ -131,6 +158,196 @@ for row in chip_rows:
     cols = st.columns(len(row))
     for col, (sym, name) in zip(cols, row):
         col.button(name, key=f"chip_{sym}", on_click=_pick, args=(sym,), use_container_width=True)
+
+
+# ─── Low-risk stock finder (steady names at a sensible price — no ML) ───
+@st.cache_data(show_spinner=False, ttl=15 * 60)
+def load_low_risk(market_key: str) -> lowrisk.LowRiskScreen:
+    # lowrisk.screen keeps its own per-day disk cache, so after the first run
+    # of the day this is a file read; the short TTL lets failed P/E lookups heal.
+    return lowrisk.screen(market_key)
+
+
+def _fmt_day(iso: str) -> str:
+    d = date.fromisoformat(iso)
+    return f"{d.day} {d:%b %Y}"
+
+
+def _low_risk_table(res: lowrisk.LowRiskScreen, symbols: list[str], with_comparison: bool) -> str:
+    """Compact HTML table (ticker + name over sector, then the four numbers that
+    matter). Company and sector text comes from a CSV, so it is escaped."""
+    mk = lowrisk.MARKETS[res.market]
+    n_sell = len(res.selloffs)
+    pct = lambda v, fmt: "—" if v is None or pd.isna(v) else format(v * 100, fmt) + "%"
+    tips = {
+        "Worst drop": "Biggest fall from a high to the low that followed, in the last 5 years",
+        "In sell-offs": f"Average move during the {n_sell} times the {mk.benchmark_name} fell "
+                        f"{mk.selloff_threshold * 100:.0f}% or more from a record high",
+        "P/E": f"Price ÷ yearly earnings per share (the lower of last year's and next year's forecast). "
+               f"{lowrisk.PRICEY_PE:.0f} or more counts as pricey",
+        "Yield": "Dividends paid over the last 12 months ÷ price (includes one-off special dividends)",
+    }
+    head = "<th>Stock</th><th>Price</th>" + "".join(
+        f'<th title="{html.escape(tip)}">{label}</th>' for label, tip in tips.items()
+    )
+    rows = []
+    for sym, r in res.table.loc[symbols].iterrows():
+        pe = "—" if pd.isna(r["pe"]) else f"{r['pe']:.0f}"
+        rows.append(
+            f"<tr><td><b>{html.escape(str(sym))}</b> {html.escape(str(r['name']))}"
+            f"<div class='lr-sub'>{html.escape(str(r['sector']))}</div></td>"
+            f"<td>{mk.currency}{r['price']:,.2f}</td><td>{pct(r['worst_drop'], '.0f')}</td>"
+            f"<td>{pct(r['avg_selloff'], '+.1f')}</td><td>{pe}</td><td>{pct(r['div_yield'], '.1f')}</td></tr>"
+        )
+    if with_comparison:
+        for label, sub, d in (
+            (mk.benchmark_name, "the index itself, for comparison", res.benchmark),
+            ("Typical stock", "the median stock in the index", res.median),
+        ):
+            rows.append(
+                f"<tr class='lr-bench'><td><b>{html.escape(label)}</b><div class='lr-sub'>{sub}</div></td>"
+                f"<td>—</td><td>{pct(d.get('worst_drop'), '.0f')}</td><td>{pct(d.get('avg_selloff'), '+.1f')}</td>"
+                f"<td>—</td><td>{pct(d.get('div_yield'), '.1f')}</td></tr>"
+            )
+    return (
+        "<div class='lr-wrap'><table class='lr-table'>"
+        f"<thead><tr>{head}</tr></thead><tbody>{''.join(rows)}</tbody></table></div>"
+    )
+
+
+def render_low_risk(res: lowrisk.LowRiskScreen) -> None:
+    mk = lowrisk.MARKETS[res.market]
+    t = res.table
+    n_sell = len(res.selloffs)
+
+    st.markdown(
+        f"**{len(t)} stocks ranked** from safest to riskiest · prices as of {_fmt_day(res.as_of)} · "
+        f"{int(t['passes'].sum())} pass every safety check"
+    )
+    if n_sell and res.selloffs[-1].recovered is None:
+        last = res.selloffs[-1]
+        st.warning(
+            f"The {mk.benchmark_name} is in a sell-off right now: it fell {abs(last.depth) * 100:.0f}% "
+            f"from its high on {_fmt_day(last.peak)} to its low on {_fmt_day(last.trough)} and has not recovered yet.",
+            icon="⚠️",
+        )
+
+    tab_short, tab_all = st.tabs(["Short list", f"All {len(t)} ranked"])
+
+    with tab_short:
+        have_pe = bool(res.fair) and (t.loc[res.fair, "valuation"] != lowrisk.UNKNOWN).any()
+        if not res.fair and not res.pricey:
+            st.info("No stock passes every safety check right now. The full ranking is in the next tab.")
+        if res.fair:
+            if have_pe:
+                st.markdown("##### Low risk at a fair price")
+                st.caption(f"Safest first. At most {lowrisk.MAX_PER_SECTOR} per sector, so the list is not all utilities.")
+            else:
+                st.markdown("##### Lowest-risk stocks")
+                st.caption("Valuation data is unavailable right now, so these are **not** checked for price. Try again in a few minutes.")
+            st.markdown(_low_risk_table(res, res.fair, with_comparison=True), unsafe_allow_html=True)
+
+            st.caption("Tap one for the full Long or Short? analysis:")
+            picks = res.fair[:6]
+            for col, sym in zip(st.columns(len(picks)), picks):
+                col.button(sym, key=f"lr_pick_{res.market}_{sym}", on_click=_pick, args=(sym,), use_container_width=True)
+
+        if res.pricey:
+            st.markdown("##### Low risk, but pricey right now")
+            st.caption(
+                f"Just as steady, but trading at {lowrisk.PRICEY_PE:.0f}× earnings or more. "
+                "You would be paying up for the safety, usually because other investors have already piled in."
+            )
+            st.markdown(_low_risk_table(res, res.pricey, with_comparison=not res.fair), unsafe_allow_html=True)
+
+        missing = res.unpriced + res.pending
+        if missing and have_pe:
+            st.caption(f"Safe enough to list but no P/E available, so left out above: {', '.join(missing)}.")
+
+        if res.fair or res.pricey:
+            st.caption(
+                "**Worst drop**: biggest fall from a high in 5 years · "
+                f"**In sell-offs**: average move during the {n_sell} times the {mk.benchmark_name} fell "
+                f"{mk.selloff_threshold * 100:.0f}%+ · "
+                f"**P/E**: price ÷ yearly earnings ({lowrisk.PRICEY_PE:.0f}+ counts as pricey) · "
+                "**Yield**: last 12 months' dividends ÷ price"
+            )
+
+    with tab_all:
+        all_df = pd.DataFrame({
+            "#": t["risk_rank"],
+            "Stock": t.index,
+            "Company": t["name"],
+            "Sector": t["sector"],
+            "Price": t["price"],
+            "Swings": t["vol"] * 100,
+            "Worst drop": t["worst_drop"] * 100,
+            "In sell-offs": t["avg_selloff"] * 100,
+            "5y return": t["cagr5"] * 100,
+            "Yield": t["div_yield"] * 100,
+            "Short-listed": t["gate_note"].where(~t["passes"], "✓ passes"),
+        })
+        st.dataframe(
+            all_df, use_container_width=True, hide_index=True, height=420,
+            column_config={
+                "#": st.column_config.NumberColumn(help="Risk rank: 1 = steadiest stock in the index."),
+                "Price": st.column_config.NumberColumn(format=f"{mk.currency}%.2f"),
+                "Swings": st.column_config.NumberColumn(
+                    format="%.0f%%", help="Volatility: how far the price typically moves in a year, up or down."),
+                "Worst drop": st.column_config.NumberColumn(
+                    format="%.0f%%", help="Biggest fall from a high to the low that followed, in the last 5 years."),
+                "In sell-offs": st.column_config.NumberColumn(
+                    format="%+.1f%%", help=f"Average move during the {n_sell} {mk.benchmark_name} sell-offs."),
+                "5y return": st.column_config.NumberColumn(
+                    format="%+.0f%%", help="Average yearly return over 5 years, dividends included."),
+                "Yield": st.column_config.NumberColumn(
+                    format="%.1f%%", help="Dividends paid over the last 12 months ÷ price."),
+                "Short-listed": st.column_config.TextColumn(help="Passes every safety check, or the first one it fails."),
+            },
+        )
+
+    if res.selloffs:
+        eps = " · ".join(
+            f"{_fmt_day(e.peak)} → {_fmt_day(e.trough)} ({e.depth * 100:.0f}%)" for e in res.selloffs
+        )
+        st.caption(f"Sell-offs measured ({mk.benchmark_name}, high to low): {eps}")
+    st.caption(
+        "How it works: each stock is ranked on price swings, sensitivity to the index, its worst drop and worst month. "
+        f"To be short-listed it must be in the safest quarter, have returned at least {lowrisk.GATE_MIN_CAGR * 100:.0f}% a year "
+        f"over 3 and 5 years, sit no more than {abs(lowrisk.GATE_MIN_VS_MA200) * 100:.0f}% below its 200-day average, and have "
+        "fallen less than the index in most sell-offs. Even the steadiest stock here has had a double-digit fall, and past "
+        "calm does not guarantee future calm — spread money across several stocks and sectors. Not financial advice."
+    )
+
+
+with st.expander("Find low-risk stocks", expanded=False):
+    st.caption(
+        "Ranks every stock in an index by how steady it has been over five years — price swings, biggest drops, "
+        "and how it held up each time the market sold off — then checks you would not be overpaying. "
+        "Price history only, no ML."
+    )
+    lr_c1, lr_c2 = st.columns([3, 2])
+    lr_market = lr_c1.radio(
+        "Market", options=list(lowrisk.MARKETS), format_func=lambda k: lowrisk.MARKETS[k].label,
+        horizontal=True, label_visibility="collapsed", key="lr_market",
+    )
+    if lr_c2.button("Find low-risk stocks", key="lr_run", use_container_width=True):
+        st.session_state.setdefault("lr_requested", set()).add(lr_market)
+
+    if lr_market in st.session_state.get("lr_requested", set()):
+        with st.spinner(
+            f"Ranking {lowrisk.MARKETS[lr_market].label} on five years of prices — "
+            "about a minute the first time each day, instant after that..."
+        ):
+            try:
+                lr_result = load_low_risk(lr_market)
+            except Exception as e:
+                lr_result = None
+                st.error(f"Could not run the low-risk screen: {e}")
+        if lr_result is not None:
+            render_low_risk(lr_result)
+    else:
+        st.caption("Press the button to run it. The first run of the day downloads prices for the whole index and takes about a minute.")
 
 symbol = normalize_symbol(st.session_state.get("sym_input", ""))
 if not symbol:
