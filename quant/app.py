@@ -13,6 +13,9 @@ Shows three things:
   2. Buy / Sell / Hold (ML model, gated by verified edge + trend + analysts)
   3. Target price (Wall Street analyst consensus with gauge)
 
+Under the recommendation: a probability cone (forecast.py), a fan of simulated
+price paths for the next 30 sessions.
+
 Plus a "Find low-risk stocks" panel (lowrisk.py): ranks the S&P 500 or the
 Hang Seng by how steady each stock has been, and separates the safe names
 that are fairly priced from the ones that are expensive right now.
@@ -43,7 +46,9 @@ import indicators
 import regime
 import ml
 import backtest
+import forecast
 import lowrisk
+import signal_log
 
 st.set_page_config(page_title="Long or Short?", page_icon="$", layout="centered")
 
@@ -96,6 +101,11 @@ st.markdown(
     .lr-table th:first-child, .lr-table td:first-child { text-align: left; white-space: normal; }
     .lr-sub { font-size: 12px; opacity: 0.65; }
     .lr-bench td { opacity: 0.7; border-bottom: none !important; padding-top: 6px; padding-bottom: 2px; }
+    .cone-key { display: flex; flex-wrap: wrap; gap: 4px 18px; font-size: 13px; opacity: 0.85; margin: 4px 0 2px 0; }
+    .cone-key i { display: inline-block; vertical-align: middle; margin-right: 6px; }
+    .cone-key .k-line { width: 18px; border-top: 2px solid; }
+    .cone-key .k-dash { border-top-style: dashed; }
+    .cone-key .k-box  { width: 14px; height: 10px; border-radius: 2px; }
     @media (max-width: 640px) {   /* phones: fit six columns without sideways scrolling */
         .lr-table { font-size: 12px; }
         .lr-table th, .lr-table td { padding: 6px 3px; }
@@ -363,30 +373,44 @@ MIN_EDGE_TRADES = 15
 MIN_EDGE_SHARPE = 0.3
 
 # 4 years: ~1000 bars → 500 to train walk-forward + ~500 out-of-sample to verify.
-START_ISO = (date.today() - timedelta(days=4 * 365)).isoformat()
+# The window follows the day data/sources.py names its per-day price files by,
+# so the window and the files roll over together, once a day.
+TODAY = sources.today_utc()
+START_ISO = (TODAY - timedelta(days=4 * 365)).isoformat()
+END_ISO = TODAY.isoformat()
+
+# How long things are remembered between page loads:
+#  - Prices and VIX are not held in Streamlit's cache at all. The data layer
+#    keeps one file per symbol per day, so a rerun is a file read and the next
+#    day's rerun reads the next day's file.
+#  - The analyst view has no file behind it, so it is re-asked this often.
+#  - Model results are keyed on the price data itself and recompute exactly
+#    when the data changes; the limits below only evict results nobody needs.
+ANALYST_TTL_SECONDS = 15 * 60
+MODEL_CACHE_TTL_SECONDS = 24 * 60 * 60
+CACHE_MAX_ENTRIES = 200
 
 
-@st.cache_data(show_spinner=False)
 def load_bars(sym: str) -> pd.DataFrame:
-    df = sources.get_bars(sym, START_ISO, use_cache=True)
+    df = sources.get_bars(sym, START_ISO, END_ISO, use_cache=True)
     df = indicators.attach_all(df)
     df = regime.label(df)
     return df
 
 
-@st.cache_data(show_spinner=False)
 def load_macro() -> pd.DataFrame | None:
     try:
-        return macro_src.get_vix(START_ISO, date.today().isoformat())
+        return macro_src.get_vix(START_ISO, END_ISO)
     except Exception:
         return None
 
 
-@st.cache_data(show_spinner=False)
-def load_analyst(sym: str) -> dict | None:
+@st.cache_data(show_spinner=False, ttl=ANALYST_TTL_SECONDS, max_entries=CACHE_MAX_ENTRIES)
+def _fetch_analyst(sym: str) -> dict:
+    """Raises when Yahoo cannot be reached, so that a failed lookup is not remembered."""
     view = analyst_src.get_analyst_view(sym)
     if view is None:
-        return None
+        raise RuntimeError(f"analyst lookup failed for {sym}")
     return {
         "mean_target": view.mean_target,
         "high_target": view.high_target,
@@ -403,10 +427,20 @@ def load_analyst(sym: str) -> dict | None:
     }
 
 
-@st.cache_data(show_spinner=False)
-def get_ml_signal(sym: str, _df_hash: int) -> dict:
-    """Ensemble ML signal at multiple horizons; return the strongest signal."""
-    macro_df = load_macro()
+def load_analyst(sym: str) -> dict | None:
+    """Analyst view, or None when the lookup failed (it is retried on the next load)."""
+    try:
+        return _fetch_analyst(sym)
+    except Exception:
+        return None
+
+
+@st.cache_data(show_spinner=False, ttl=MODEL_CACHE_TTL_SECONDS, max_entries=CACHE_MAX_ENTRIES)
+def get_ml_signal(df: pd.DataFrame, macro_df: pd.DataFrame | None) -> dict:
+    """Ensemble ML signal at multiple horizons; return the strongest signal.
+
+    Cached on the contents of `df` and `macro_df`: same data, same answer.
+    """
     signals: list[dict] = []
     for horizon in (5, 10, 20):
         try:
@@ -421,22 +455,26 @@ def get_ml_signal(sym: str, _df_hash: int) -> dict:
     return max(signals, key=lambda s: s.get("confidence", 0.0))
 
 
-@st.cache_data(show_spinner=False)
-def check_edge(sym: str, _df_hash: int) -> dict | None:
+@st.cache_data(show_spinner=False, ttl=MODEL_CACHE_TTL_SECONDS, max_entries=CACHE_MAX_ENTRIES)
+def _walk_forward(df: pd.DataFrame, macro_df: pd.DataFrame | None) -> dict:
+    """Cached on the contents of `df` and `macro_df`. Raises when it cannot run."""
+    wf = ml.EnsembleWalkForward(train_size=500, step_size=60)
+    positions = wf.positions(df, macro_df=macro_df)
+    result = backtest.run(df, positions, fee_bps=1.0, slippage_bps=1.0)
+    m = result.metrics
+    return {
+        "win_rate": float(m.get("win_rate", 0.0)),
+        "sharpe": float(m.get("sharpe", 0.0)),
+        "trades": int(m.get("trades", 0)),
+        "total_return": float(m.get("total_return", 0.0)),
+    }
+
+
+def check_edge(df: pd.DataFrame, macro_df: pd.DataFrame | None) -> dict | None:
     """Walk-forward backtest on this exact symbol: does the model actually
     have a historical edge here? None = can't verify = don't trade."""
     try:
-        macro_df = load_macro()
-        wf = ml.EnsembleWalkForward(train_size=500, step_size=60)
-        positions = wf.positions(df, macro_df=macro_df)
-        result = backtest.run(df, positions, fee_bps=1.0, slippage_bps=1.0)
-        m = result.metrics
-        return {
-            "win_rate": float(m.get("win_rate", 0.0)),
-            "sharpe": float(m.get("sharpe", 0.0)),
-            "trades": int(m.get("trades", 0)),
-            "total_return": float(m.get("total_return", 0.0)),
-        }
+        return _walk_forward(df, macro_df)
     except Exception:
         return None
 
@@ -510,6 +548,162 @@ def gated_signal(
     return "SELL", "sell", rationale
 
 
+# ─── Probability cone: a fan of simulated price paths (forecast.py) ───
+CONE_SESSIONS = 30
+CONE_CHECKPOINTS = (10, 30)   # sessions ahead listed in the table under the chart
+# One hue for everything simulated, grey for what actually happened. Both clear
+# 3:1 contrast on Streamlit's light and dark backgrounds.
+CONE_COLOR = "#2f86e8"
+ACTUAL_COLOR = "#7d8590"
+CONE_OUTER_OPACITY = 0.20     # the 90% band; the 50% band is drawn on top of it
+CONE_INNER_OPACITY = 0.25
+
+
+@st.cache_data(show_spinner=False, ttl=MODEL_CACHE_TTL_SECONDS, max_entries=CACHE_MAX_ENTRIES)
+def simulate_cone(spot: float, daily_vol: float, win_prob: float, direction: str) -> pd.DataFrame:
+    return forecast.simulate_cone(spot, daily_vol, win_prob, direction, days=CONE_SESSIONS)
+
+
+def trades_at_weekends(index: pd.DatetimeIndex) -> bool:
+    """True for symbols with weekend bars (crypto): their sessions are calendar days."""
+    return bool((index[-30:].day_of_week >= 5).any())
+
+
+def session_dates(index: pd.DatetimeIndex, n: int) -> pd.DatetimeIndex:
+    """The last bar's date and the n sessions after it, as plain dates.
+
+    Exchange holidays are not skipped, so the far end of the axis is approximate.
+    """
+    last = index[-1].tz_localize(None).normalize()
+    return pd.date_range(last, periods=n + 1, freq="D" if trades_at_weekends(index) else "B")
+
+
+def cone_chart(closes: pd.Series, cone: pd.DataFrame, cur: str) -> alt.LayerChart:
+    """Recent closes, then the simulated fan: 90% band, 50% band, median path."""
+    money = lambda v: f"{cur}{v:,.2f}"
+    actual = pd.DataFrame({
+        "date": closes.index.tz_localize(None).normalize(),
+        "price": closes.to_numpy(),
+    })
+    sim = cone.assign(date=session_dates(closes.index, len(cone) - 1))
+
+    # One row per date for the hover read-out. The fan's first row is the last
+    # close itself, so it is left to the actual-price rows.
+    tips = pd.concat([
+        pd.DataFrame({
+            "date": actual["date"],
+            "Price": [f"{money(v)} (actual close)" for v in actual["price"]],
+            "Half of the paths": "—",
+            "90% of the paths": "—",
+        }),
+        pd.DataFrame({
+            "date": sim["date"],
+            "Price": [f"{money(v)} (middle path)" for v in sim["p50"]],
+            "Half of the paths": [f"{money(a)} to {money(b)}" for a, b in zip(sim["p25"], sim["p75"])],
+            "90% of the paths": [f"{money(a)} to {money(b)}" for a, b in zip(sim["p5"], sim["p95"])],
+        }).iloc[1:],
+    ], ignore_index=True)
+
+    x = alt.X("date:T", axis=alt.Axis(title=None, grid=False))
+    y_scale = alt.Scale(zero=False)
+    fan = alt.Chart(sim)
+    outer = fan.mark_area(color=CONE_COLOR, opacity=CONE_OUTER_OPACITY).encode(
+        x=x, y=alt.Y("p5:Q", scale=y_scale, axis=alt.Axis(title=None)), y2="p95:Q")
+    inner = fan.mark_area(color=CONE_COLOR, opacity=CONE_INNER_OPACITY).encode(
+        x=x, y=alt.Y("p25:Q", scale=y_scale), y2="p75:Q")
+    median = fan.mark_line(color=CONE_COLOR, strokeWidth=2, strokeDash=[6, 4]).encode(
+        x=x, y=alt.Y("p50:Q", scale=y_scale))
+    history = alt.Chart(actual).mark_line(color=ACTUAL_COLOR, strokeWidth=2).encode(
+        x=x, y=alt.Y("price:Q", scale=y_scale))
+
+    # Hover: wide invisible rules catch the pointer anywhere in the plot and
+    # carry the read-out; a hairline marks the date being read.
+    nearest = alt.selection_point(fields=["date"], nearest=True, on="mouseover", clear="mouseout", empty=False)
+    catcher = alt.Chart(tips).mark_rule(strokeWidth=8, opacity=0).encode(
+        x=x,
+        tooltip=[
+            alt.Tooltip("date:T", title="Date", format="%a %d %b %Y"),
+            alt.Tooltip("Price:N"),
+            alt.Tooltip("Half of the paths:N"),
+            alt.Tooltip("90% of the paths:N"),
+        ],
+    ).add_params(nearest)
+    crosshair = alt.Chart(tips).mark_rule(color=ACTUAL_COLOR, strokeWidth=1).encode(x=x).transform_filter(nearest)
+
+    return (outer + inner + median + history + crosshair + catcher).properties(height=240)
+
+
+CONE_KEY_HTML = f"""
+<div class="cone-key">
+  <span><i class="k-line" style="border-color:{ACTUAL_COLOR};"></i>Actual price</span>
+  <span><i class="k-line k-dash" style="border-color:{CONE_COLOR};"></i>Middle simulated path</span>
+  <span><i class="k-box" style="background:{CONE_COLOR}; opacity:{1 - (1 - CONE_OUTER_OPACITY) * (1 - CONE_INNER_OPACITY):.2f};"></i>Half of the paths</span>
+  <span><i class="k-box" style="background:{CONE_COLOR}; opacity:{CONE_OUTER_OPACITY:.2f};"></i>90% of the paths</span>
+</div>
+"""
+
+
+def cone_table(cone: pd.DataFrame, spot: float, cur: str, unit: str) -> str:
+    """The fan in numbers at a few checkpoints: the same values the chart draws.
+
+    Returns an HTML table in the compact style of the low-risk lists.
+    """
+    cur = html.escape(cur)
+
+    def cell(*levels: float) -> str:
+        prices = " to ".join(f"{cur}{v:,.2f}" for v in levels)
+        # "+ 0.0" turns a rounded -0.0 into 0.0, so a flat path never reads "-0.0%"
+        moves = " to ".join(f"{round((v / spot - 1) * 100, 1) + 0.0:+.1f}%" for v in levels)
+        return f'<td>{prices}<div class="lr-sub">{moves}</div></td>'
+
+    rows = []
+    for d in CONE_CHECKPOINTS:
+        r = cone.iloc[min(d, len(cone) - 1)]
+        rows.append(
+            f"<tr><td>After {d} {unit}</td>{cell(r['p50'])}{cell(r['p25'], r['p75'])}{cell(r['p5'], r['p95'])}</tr>"
+        )
+    return (
+        '<div class="lr-wrap"><table class="lr-table"><thead><tr>'
+        "<th></th><th>Middle path</th><th>Half of the paths</th><th>90% of the paths</th>"
+        f"</tr></thead><tbody>{''.join(rows)}</tbody></table></div>"
+    )
+
+
+def render_cone(df: pd.DataFrame, signal: str, confidence: float, cur: str, unit: str) -> None:
+    """Draw the fan. It leans only when there is a BUY or SELL to lean on."""
+    spot = float(df["close"].iloc[-1])
+    daily_vol = float(df["vol_20"].iloc[-1]) / (252 ** 0.5)   # vol_20 is annualised
+    if not (daily_vol > 0):                                    # also catches NaN
+        st.caption("Not enough recent price history to simulate a range.")
+        return
+
+    direction = {"BUY": "long", "SELL": "short"}.get(signal, "flat")
+    if direction == "flat":
+        win = 0.5
+        lean = "No lean either way, because there is no BUY or SELL signal: this is only how far the price typically moves."
+    else:
+        win = signal_log.get_calibrated_win(confidence)
+        scored = signal_log.journal_stats()["scored"]
+        source = (
+            f"the back-tested rate, updated with {scored} live results" if scored
+            else "in back-tests; no live results have been recorded here yet"
+        )
+        lean = (
+            f"For the first {forecast.EDGE_HORIZON_DAYS} {unit} the paths lean "
+            f"{'up' if direction == 'long' else 'down'}, because signals this confident "
+            f"were right about {win * 100:.0f}% of the time ({source}). After that there is no lean."
+        )
+    cone = simulate_cone(spot, daily_vol, win, direction)
+
+    st.markdown(CONE_KEY_HTML, unsafe_allow_html=True)
+    st.altair_chart(cone_chart(df["close"].tail(60), cone, cur), use_container_width=True)
+    st.markdown(cone_table(cone, spot, cur, unit), unsafe_allow_html=True)
+    st.caption(
+        f"10,000 simulated price paths from the last close, sized to its recent swings "
+        f"(about {daily_vol * 100:.1f}% a day). {lean} A range of possibilities, not a prediction."
+    )
+
+
 # ─── Load ───
 with st.spinner(f"Loading {symbol}..."):
     try:
@@ -526,10 +720,11 @@ with st.spinner("Fetching Wall Street analyst consensus..."):
     analyst = load_analyst(symbol)
 
 with st.spinner("Running ML ensemble..."):
-    ml_sig = get_ml_signal(symbol, len(df))
+    macro_df = load_macro()
+    ml_sig = get_ml_signal(df, macro_df)
 
 with st.spinner(f"Verifying the model's track record on {symbol} (walk-forward backtest)..."):
-    edge = check_edge(symbol, len(df))
+    edge = check_edge(df, macro_df)
 
 # ─── Compute ───
 trend_label, trend_emoji = compute_trend(df)
@@ -537,6 +732,8 @@ signal, css, rationale = gated_signal(ml_sig, analyst, edge, trend_label)
 current_price = float(df["close"].iloc[-1])
 prev_price = float(df["close"].iloc[-2])
 day_chg = (current_price / prev_price - 1) * 100
+last_bar = df.index[-1]
+as_of = f"{last_bar:%a} {last_bar.day} {last_bar:%b %Y}"
 cur = currency_prefix(symbol, analyst)
 display_name = (analyst or {}).get("name") or symbol
 
@@ -547,7 +744,10 @@ st.markdown(
     <h3 style="margin-bottom:0;">{display_name} <span style="opacity:.6; font-size:.7em;">{symbol}</span></h3>
     <div style="font-size:34px; font-weight:800;">
         {cur}{current_price:,.2f}
-        <span class="{chg_cls}" style="font-size:20px;">{day_chg:+.2f}% today</span>
+        <span class="{chg_cls}" style="font-size:20px;">{day_chg:+.2f}%</span>
+    </div>
+    <div style="font-size:13px; opacity:.65; margin-bottom:6px;">
+        Close on {as_of} · daily prices, not a live quote
     </div>
     """,
     unsafe_allow_html=True,
@@ -623,6 +823,19 @@ if edge is not None:
         f"{edge['trades']} trades · {edge['total_return']*100:+.1f}% return · {verdict}"
     )
 
+# ─── Probability cone ───
+cone_unit = "days" if trades_at_weekends(df.index) else "trading days"
+cone_args = (df, signal, float(ml_sig.get("confidence", 0.0)), cur, cone_unit)
+try:
+    if signal in ("BUY", "SELL"):
+        st.markdown(f"**Where the price could go: next {CONE_SESSIONS} {cone_unit}**")
+        render_cone(*cone_args)
+    else:
+        with st.expander(f"Typical price range over the next {CONE_SESSIONS} {cone_unit}"):
+            render_cone(*cone_args)
+except Exception as e:
+    st.caption(f"Could not draw the price-range chart: {e}")
+
 # ─── 3. Wall Street target with Yahoo-style rating gauge ───
 if analyst and analyst.get("mean_target"):
     mean = analyst["mean_target"]
@@ -673,12 +886,17 @@ if analyst and analyst.get("mean_target"):
         unsafe_allow_html=True,
     )
 else:
+    no_target = (
+        "Could not load the analyst view just now. It is tried again each time the page loads."
+        if analyst is None
+        else "No analyst coverage for this symbol (common for crypto / ETFs / indexes)"
+    )
     st.markdown(
-        """
+        f"""
         <div class="big-card hold">
           <div class="stat-lbl">Wall Street Target</div>
           <div class="big-signal">n/a</div>
-          <div class="big-caption">No analyst coverage for this symbol (common for crypto / ETFs / indexes)</div>
+          <div class="big-caption">{no_target}</div>
         </div>
         """,
         unsafe_allow_html=True,
