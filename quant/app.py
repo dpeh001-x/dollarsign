@@ -40,6 +40,7 @@ import pandas as pd
 import streamlit as st
 
 from data import sources
+from data import sessions
 from data import macro as macro_src
 from data import analyst as analyst_src
 import indicators
@@ -373,16 +374,24 @@ MIN_EDGE_TRADES = 15
 MIN_EDGE_SHARPE = 0.3
 
 # 4 years: ~1000 bars → 500 to train walk-forward + ~500 out-of-sample to verify.
-# The window follows the day data/sources.py names its per-day price files by,
-# so the window and the files roll over together, once a day.
-TODAY = sources.today_utc()
-START_ISO = (TODAY - timedelta(days=4 * 365)).isoformat()
-END_ISO = TODAY.isoformat()
+HISTORY = timedelta(days=4 * 365)
+
+
+def data_window(sym: str) -> tuple[str, str]:
+    """(start, end) for this symbol's bars, `end` being left out.
+
+    The window ends with the symbol's last finished session (data/sessions.py)
+    and moves forward when the next one finishes: about 45 minutes after that
+    market's close, not at midnight.
+    """
+    last = sessions.last_complete_session(sym)
+    return (last - HISTORY).isoformat(), (last + timedelta(days=1)).isoformat()
+
 
 # How long things are remembered between page loads:
 #  - Prices and VIX are not held in Streamlit's cache at all. The data layer
-#    keeps one file per symbol per day, so a rerun is a file read and the next
-#    day's rerun reads the next day's file.
+#    keeps one file per symbol per session, so a rerun is a file read and the
+#    first rerun after a session finishes downloads the new close.
 #  - The analyst view has no file behind it, so it is re-asked this often.
 #  - Model results are keyed on the price data itself and recompute exactly
 #    when the data changes; the limits below only evict results nobody needs.
@@ -392,15 +401,18 @@ CACHE_MAX_ENTRIES = 200
 
 
 def load_bars(sym: str) -> pd.DataFrame:
-    df = sources.get_bars(sym, START_ISO, END_ISO, use_cache=True)
+    start, end = data_window(sym)
+    df = sources.get_bars(sym, start, end, use_cache=True)
     df = indicators.attach_all(df)
     df = regime.label(df)
     return df
 
 
-def load_macro() -> pd.DataFrame | None:
+def load_macro(sym: str) -> pd.DataFrame | None:
+    """VIX over the symbol's window, dated by when each of its bars could know it."""
+    start, end = data_window(sym)
     try:
-        return macro_src.get_vix(START_ISO, END_ISO)
+        return macro_src.vix_for(sym, start, end)
     except Exception:
         return None
 
@@ -720,7 +732,7 @@ with st.spinner("Fetching Wall Street analyst consensus..."):
     analyst = load_analyst(symbol)
 
 with st.spinner("Running ML ensemble..."):
-    macro_df = load_macro()
+    macro_df = load_macro(symbol)
     ml_sig = get_ml_signal(df, macro_df)
 
 with st.spinner(f"Verifying the model's track record on {symbol} (walk-forward backtest)..."):
