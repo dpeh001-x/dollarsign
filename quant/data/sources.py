@@ -5,6 +5,7 @@ files or hardcoded. See quant/config.py for the loader.
 """
 from __future__ import annotations
 
+import json
 import logging
 import sys
 from datetime import timedelta
@@ -23,10 +24,15 @@ logger = logging.getLogger(__name__)
 CACHE_DIR = Path(__file__).resolve().parent.parent / "cache"
 CACHE_DIR.mkdir(exist_ok=True)
 
+PRICES = ["open", "high", "low", "close"]
+
+
+def _file_stem(symbol: str) -> str:
+    return symbol.upper().replace("/", "_")
+
 
 def _cache_path(symbol: str, start: str, end: str, timeframe: str) -> Path:
-    safe = symbol.upper().replace("/", "_")
-    return CACHE_DIR / f"{safe}_{timeframe}_{start}_{end}.parquet"
+    return CACHE_DIR / f"{_file_stem(symbol)}_{timeframe}_{start}_{end}.parquet"
 
 
 def _drop_unpriced(df: pd.DataFrame) -> pd.DataFrame:
@@ -37,7 +43,7 @@ def _drop_unpriced(df: pd.DataFrame) -> pd.DataFrame:
     """
     if df.empty:
         return df
-    return df.dropna(subset=["open", "high", "low", "close"])
+    return df.dropna(subset=PRICES)
 
 
 def in_ns(df: pd.DataFrame) -> pd.DataFrame:
@@ -112,7 +118,12 @@ def _fetch_alpaca(symbol: str, start: str, end: str, timeframe: str = "1Day") ->
 
 
 def _fetch_yfinance(symbol: str, start: str, end: str, timeframe: str = "1Day") -> pd.DataFrame:
-    """Fallback: yfinance daily/hourly bars."""
+    """Fallback: yfinance daily/hourly bars.
+
+    Yahoo lowers daily prices for dividends paid since, but not hourly ones.
+    An hourly frame lists the dividends that fall inside it in
+    attrs["dividends"], as {ex-dividend date: amount}.
+    """
     import yfinance as yf
 
     interval_map = {"1Day": "1d", "1Hour": "1h", "1Min": "1m"}
@@ -125,6 +136,7 @@ def _fetch_yfinance(symbol: str, start: str, end: str, timeframe: str = "1Day") 
         interval=interval,
         progress=False,
         auto_adjust=True,
+        actions=timeframe == "1Hour",
         threads=False,
     )
     if df.empty:
@@ -136,66 +148,130 @@ def _fetch_yfinance(symbol: str, start: str, end: str, timeframe: str = "1Day") 
     if df.index.tz is None:
         df.index = df.index.tz_localize("UTC")
     df.index.name = "date"
-    return df[["open", "high", "low", "close", "volume"]].astype(float)
+    out = df[["open", "high", "low", "close", "volume"]].astype(float)
+    if "dividends" in df.columns:
+        paid = df["dividends"][df["dividends"] > 0]
+        out.attrs["dividends"] = {day.date().isoformat(): float(amount) for day, amount in paid.items()}
+    return out
 
 
-# How far back hourly bars are read when a day's bar is built from them: far
-# enough to compare a few earlier sessions' volume with the daily series.
+# How far back days missing from Yahoo's daily series are looked for, and hourly
+# bars are read to build them from. Yahoo has been seen to leave a day out and
+# add it within a week. The span also has to hold a few sessions both series
+# have, to compare their volumes.
 HOURLY_LOOKBACK = timedelta(days=10)
 
 
-def _fill_latest_from_hourly(symbol: str, daily: pd.DataFrame) -> pd.DataFrame:
-    """Add the last finished session to Yahoo's daily bars when they lack it.
+def _untraded_path(symbol: str) -> Path:
+    return CACHE_DIR / f"{_file_stem(symbol)}_untraded.json"
+
+
+def _untraded_days(symbol: str) -> set[str]:
+    """Recent dates (YYYY-MM-DD) already found to have had no trading."""
+    try:
+        return set(json.loads(_untraded_path(symbol).read_text()))
+    except (OSError, ValueError):       # none noted yet, or the file is being written
+        return set()
+
+
+def _missing_days(symbol: str, priced: pd.DataFrame, end: str) -> list[pd.Timestamp]:
+    """Finished days of the last HOURLY_LOOKBACK, dated before `end`, that
+    `priced` could be expected to have a bar for and does not. Exchange
+    holidays are among them: the calendar is not known here."""
+    last = sessions.last_complete_session(symbol)
+    stop = pd.Timestamp(end, tz="UTC")
+    # Futures and currencies count as round the clock but have no weekend bars.
+    # Their hourly series does start on Sunday evening: that is not a session.
+    weekends = sessions.market_for(symbol).weekends and bool((priced.index.day_of_week >= 5).any())
+    return [day for day in pd.date_range(last - HOURLY_LOOKBACK, last, tz="UTC")
+            if priced.index[0] < day < stop and day not in priced.index
+            and (weekends or day.day_of_week < 5)]
+
+
+def _match_dividends(built: pd.DataFrame, priced: pd.DataFrame, dividends: dict[str, float]) -> pd.DataFrame:
+    """Lower the prices in `built` for dividends the way the daily series is.
+
+    Without this a day built from before an ex-dividend date would stand above
+    its neighbours by the dividend. Yahoo does not always lower its daily
+    prices by the dividend it lists (for London shares it mostly does not), so
+    each one is applied only if the days both series have show that Yahoo did.
+    """
+    built, unadjusted = built.copy(), built["close"]
+    for ex_day, paid in sorted(dividends.items(), reverse=True):
+        before = built.index < pd.Timestamp(ex_day, tz="UTC")
+        if not before.any():
+            continue
+        lowered = 1 - paid / unadjusted[before].iloc[-1]
+        seen = (priced["close"].reindex(built.index) / built["close"])[before].median()
+        if abs(seen - lowered) < abs(seen - 1):
+            built.loc[before, PRICES] *= lowered
+    return built
+
+
+def _fill_from_hourly(symbol: str, daily: pd.DataFrame, end: str) -> pd.DataFrame:
+    """Add the recent finished sessions that Yahoo's daily bars lack.
 
     Yahoo's daily series is often behind its own hourly one: for hours after a
     close the newest day can be a row with a volume and no prices, or not be
-    there at all. The hourly bars of that day are complete by then, so the
-    day's bar is put together from them: its close is the last hourly close
-    (in Hong Kong that is the closing-auction price), its open, high and low
-    come from regular hours, and its volume is an estimate. Yahoo's own bar
-    takes its place with the next session's download, if Yahoo has it by then.
+    there at all, and a day can stay left out after later ones have come in.
+    The hourly bars of that day are complete by then, so the day's bar is put
+    together from them: its close is the last hourly close (in Hong Kong that
+    is the closing-auction price), its open, high and low come from regular
+    hours, and its volume is an estimate. Yahoo's own bar takes its place with
+    the next session's download, if Yahoo has it by then.
+
+    Hourly bars are only downloaded when a day is missing. A holiday looks the
+    same until they have been read, so a day they show nothing for is noted in
+    a small file and not looked up again: a holiday costs each symbol one
+    extra download, not one per session for as long as it is in the window.
     """
-    last = sessions.last_complete_session(symbol)
-    day = pd.Timestamp(last, tz="UTC")
     priced = _drop_unpriced(daily)
-    if priced.empty or day in priced.index:
-        return daily
+    if priced.empty:
+        return priced
+    untraded = _untraded_days(symbol)
+    missing = [day for day in _missing_days(symbol, priced, end) if day.date().isoformat() not in untraded]
+    if not missing:
+        return priced
+
+    last = sessions.last_complete_session(symbol)
+    first = last - HOURLY_LOOKBACK
+    names = ", ".join(day.date().isoformat() for day in missing)
     try:
         hours = _drop_unpriced(_fetch_yfinance(
-            symbol, (last - HOURLY_LOOKBACK).isoformat(), (last + timedelta(days=2)).isoformat(), "1Hour"))
+            symbol, first.isoformat(), (last + timedelta(days=2)).isoformat(), "1Hour"))
     except Exception as e:
-        logger.warning("%s: no hourly bars to build %s from: %s", symbol, last, e)
-        return daily
+        logger.warning("%s: no hourly bars to build %s from: %s", symbol, names, e)
+        return priced
     if hours.empty:
-        return daily
-    dates = hours.index.date                    # in the exchange's own time zone
-    session = hours[dates == last]
-    if session.empty:
-        return daily                            # nothing traded that day: a holiday
+        return priced
+    days = pd.DatetimeIndex(hours.index.date).tz_localize("UTC")     # dates in the exchange's own time zone
+    built = hours.groupby(days).agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"})
+
+    # No hourly bars on a day, and some on a later one: nothing traded that day.
+    closed = {day.date().isoformat() for day in missing if day not in built.index and day < built.index[-1]}
+    if closed:
+        recent = {day for day in untraded if day >= first.isoformat()}
+        _untraded_path(symbol).write_text(json.dumps(sorted(recent | closed)))
 
     # Hourly volumes can leave out auctions and off-exchange trades and add up
     # to less than the day's. Scale by how much less on the sessions both
     # series have. (The volume on Yahoo's price-less row is not used: it has
     # been seen holding the next session's running total.)
-    hourly = hours["volume"].groupby(dates).sum()
-    hourly.index = pd.DatetimeIndex(hourly.index).tz_localize("UTC")
-    ratio = (priced["volume"].reindex(hourly.index) / hourly.where(hourly > 0)).dropna()
-    volume = float(session["volume"].sum()) * (float(ratio.median()) if len(ratio) else 1.0)
+    ratio = (priced["volume"].reindex(built.index) / built["volume"].where(built["volume"] > 0)).dropna()
+    built["volume"] *= float(ratio.median()) if len(ratio) else 1.0
+    built = _match_dividends(built, priced, hours.attrs.get("dividends", {}))
 
-    bar = pd.DataFrame(
-        {"open": session["open"].iloc[0], "high": session["high"].max(), "low": session["low"].min(),
-         "close": session["close"].iloc[-1], "volume": volume},
-        index=pd.DatetimeIndex([day], name=daily.index.name),
-    )
-    logger.info("%s: %s built from %d hourly bars", symbol, last, len(session))
-    return pd.concat([priced, bar]).sort_index()
+    bars = built[built.index.isin(missing)]
+    if bars.empty:
+        return priced
+    logger.info("%s: built from hourly bars: %s", symbol, ", ".join(str(day.date()) for day in bars.index))
+    return pd.concat([priced, bars]).sort_index().rename_axis(priced.index.name)
 
 
-def yahoo_daily(symbol: str, start: str, end: str, fill_latest: bool) -> pd.DataFrame:
-    """Yahoo's daily bars. With fill_latest, the last finished session is
-    added from hourly bars when the daily series does not have it yet."""
-    df = _fetch_yfinance(symbol, start, end, "1Day")
-    return _fill_latest_from_hourly(symbol, df) if fill_latest else df
+def yahoo_daily(symbol: str, start: str, end: str) -> pd.DataFrame:
+    """Yahoo's daily bars, with recent finished sessions it left out added
+    from its hourly bars."""
+    return _fill_from_hourly(symbol, _fetch_yfinance(symbol, start, end, "1Day"), end)
 
 
 SOURCE_ORDER_AUTO = ("alpaca", "polygon", "yfinance")
@@ -224,8 +300,9 @@ def get_bars(
     cache file is named by that clamped `end`, so a new file, and a new
     download, starts when the next session finishes.
 
-    Yahoo is often hours late with that session's daily bar, so it is built
-    from Yahoo's hourly bars when missing (_fill_latest_from_hourly). If it
+    Yahoo is often hours late with that session's daily bar, and at times
+    leaves out an earlier one, so a recent session that is missing is built
+    from Yahoo's hourly bars (_fill_from_hourly). If the last finished session
     cannot be had either way, the download is repeated every
     sessions.RETRY_AFTER until it can; the file is used in between, and
     whenever the repeat fails.
@@ -282,7 +359,7 @@ def get_bars(
                     raise RuntimeError("Polygon not configured")
                 df = polygon_src.fetch_bars(symbol, start, end, timeframe)
             elif src == "yfinance" and daily:
-                df = yahoo_daily(symbol, start, end, fill_latest=up_to_date)
+                df = yahoo_daily(symbol, start, end)
             elif src == "yfinance":
                 df = _fetch_yfinance(symbol, start, end, timeframe)
             else:

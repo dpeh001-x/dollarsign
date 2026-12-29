@@ -59,12 +59,16 @@ NO_HOURLY = hourly("2026-01-02", "UTC", ())
 @contextmanager
 def price_source(history: pd.DataFrame, honours_end: bool = True, hours: pd.DataFrame = NO_HOURLY):
     """sources.get_bars over an empty cache folder and a fake download.
-    Yields a dict: "history", "hours" and "down" can be changed, "asked"
-    lists the `end` of each daily download."""
-    src = {"history": history, "hours": hours, "down": False, "asked": []}
+    Yields a dict: "history", "hours", "down" and "hours_down" can be changed,
+    "asked" lists the `end` of each daily download and "asked_hours" of each
+    hourly one."""
+    src = {"history": history, "hours": hours, "down": False, "hours_down": False, "asked": [], "asked_hours": []}
 
     def download(symbol, start, end, timeframe="1Day"):
         if timeframe == "1Hour":
+            src["asked_hours"].append(end)
+            if src["hours_down"]:
+                raise RuntimeError("Yahoo is not answering")
             return src["hours"].copy()
         src["asked"].append(end)
         if src["down"]:
@@ -81,6 +85,21 @@ def price_source(history: pd.DataFrame, honours_end: bool = True, hours: pd.Data
 
 def newest(df: pd.DataFrame) -> date:
     return df.index[-1].date()
+
+
+def day(text: str) -> pd.Timestamp:
+    return pd.Timestamp(text, tz="UTC")
+
+
+def without(df: pd.DataFrame, *days: str) -> pd.DataFrame:
+    return df.drop([day(d) for d in days])
+
+
+def new_york_hours(daily: pd.DataFrame, *days: str) -> pd.DataFrame:
+    """Hourly bars for `days`, ending on the close `daily` has for each and
+    adding up to half of its million shares."""
+    return pd.concat([hourly(d, "America/New_York", (90.0,) * 6 + (daily.loc[day(d), "close"],), volume=500_000 / 7)
+                      for d in days])
 
 
 # ─── Which session is finished ──────────────────────────────────────────
@@ -206,6 +225,130 @@ def test_a_holiday_has_no_hourly_bars_and_adds_nothing():
         assert newest(sources.get_bars("0700.HK", "2026-01-01")) == date(2026, 12, 24)
 
 
+# ─── Days left out in the middle ────────────────────────────────────────
+WEEK = ("2026-12-17", "2026-12-18", "2026-12-21", "2026-12-22", "2026-12-23")
+
+
+def test_a_day_left_out_before_later_ones_is_built_from_hourly_bars():
+    """Seen on 23 Dec 2026 for US symbols: rows for the 21st and the 23rd,
+    none for the 22nd, so the page compared the 23rd's close with the 21st's."""
+    full = sources.in_ns(bars(end="2026-12-23"))
+    with clock(utc(12, 23, 23)), \
+            price_source(without(full, "2026-12-22"), hours=new_york_hours(full, *WEEK)) as src:
+        got = sources.get_bars("AAPL", "2026-01-01")
+        assert got.index.equals(full.index)                                # the 22nd is back, in its place
+        built = got.loc[day("2026-12-22")]
+        assert built["close"] == full["close"].iloc[-2] and round(built["volume"]) == 1_000_000
+        pd.testing.assert_frame_equal(without(got, "2026-12-22"), without(full, "2026-12-22"), check_freq=False)
+        sources.get_bars("AAPL", "2026-01-01")
+        assert len(src["asked"]) == len(src["asked_hours"]) == 1           # and the file has it
+
+
+def test_a_day_left_without_prices_before_later_ones_does_not_lend_its_volume():
+    full = bars(end="2026-12-23")
+    daily = full.copy()
+    daily.loc[day("2026-12-22")] = [np.nan] * 4 + [77_000_000.0]           # the next session's running total
+    with clock(utc(12, 23, 23)), price_source(daily, hours=new_york_hours(full, *WEEK)):
+        built = sources.get_bars("AAPL", "2026-01-01").loc[day("2026-12-22")]
+    assert built["close"] == full["close"].iloc[-2] and round(built["volume"]) == 1_000_000
+
+
+def test_filling_an_earlier_day_adds_nothing_of_a_session_still_trading():
+    full = bars(end="2026-12-24")
+    hours = new_york_hours(full, *WEEK, "2026-12-24")
+    with clock(utc(12, 24, 16)), price_source(without(full, "2026-12-22"), hours=hours):   # 11:00 on Thursday
+        got = sources.get_bars("AAPL", "2026-01-01")
+    assert day("2026-12-22") in got.index and newest(got) == date(2026, 12, 23)
+
+
+def test_nothing_missing_means_no_hourly_download():
+    gap_long_ago = without(bars(end="2026-12-23"), "2026-12-04")           # out of hourly reach: left alone
+    with clock(utc(12, 23, 23)), price_source(bars(end="2026-12-23")) as src:
+        sources.get_bars("AAPL", "2026-01-01")
+        src["history"] = gap_long_ago
+        assert day("2026-12-04") not in sources.get_bars("MSFT", "2026-01-01").index
+        assert len(src["asked"]) == 2 and src["asked_hours"] == []
+
+
+def test_a_holiday_is_looked_up_once_and_not_every_session_after_it():
+    """Friday 25 Dec again, once Monday has closed: a weekday with no bar, like a day left out."""
+    full = bars(end="2026-12-30")
+    history = without(full, "2026-12-25")
+    with clock(utc(12, 28, 23)) as time, \
+            price_source(history, hours=new_york_hours(full, *WEEK, "2026-12-24", "2026-12-28")) as src:
+        for today in (28, 29, 30):
+            time["now"] = utc(12, today, 23)
+            got = sources.get_bars("AAPL", "2026-01-01")
+            assert newest(got) == date(2026, 12, today) and day("2026-12-25") not in got.index
+        assert len(src["asked"]) == 3 and len(src["asked_hours"]) == 1
+
+        # A day left out later is still looked up, and the holiday still adds nothing.
+        src["history"] = without(history, "2026-12-29")
+        src["hours"] = new_york_hours(full, *WEEK, "2026-12-24", "2026-12-28", "2026-12-29", "2026-12-30")
+        got = sources.get_bars("AAPL", "2026-01-02")
+        assert day("2026-12-29") in got.index and day("2026-12-25") not in got.index
+        assert len(src["asked_hours"]) == 2
+
+
+def test_hourly_bars_that_stop_before_the_day_do_not_make_it_a_holiday():
+    full = bars(end="2026-12-23")
+    with clock(utc(12, 23, 23)), \
+            price_source(without(full, "2026-12-22"), hours=new_york_hours(full, *WEEK[:3])) as src:
+        assert day("2026-12-22") not in sources.get_bars("AAPL", "2026-01-01").index
+        src["hours_down"] = True                                           # no answer says nothing either
+        assert day("2026-12-22") not in sources.get_bars("AAPL", "2026-01-02").index
+        src["hours_down"], src["hours"] = False, new_york_hours(full, *WEEK)
+        assert day("2026-12-22") in sources.get_bars("AAPL", "2026-01-03").index
+
+
+def test_an_earlier_end_is_filled_only_up_to_it():
+    full = bars(end="2026-12-23")
+    with clock(utc(12, 23, 23)), \
+            price_source(without(full, "2026-12-18", "2026-12-22"), hours=new_york_hours(full, *WEEK)):
+        got = sources.get_bars("AAPL", "2026-01-01", "2026-12-22")
+    assert day("2026-12-18") in got.index and newest(got) == date(2026, 12, 21)
+
+
+def test_a_day_built_from_before_a_dividend_is_lowered_like_its_neighbours():
+    """Yahoo lowers daily prices before an ex-dividend date and leaves hourly
+    ones as traded. For London shares it lists the dividend and mostly does
+    not lower them: then the built day must not be lowered either."""
+    traded = bars(end="2026-12-23")
+    hours = new_york_hours(traded, *WEEK)
+    hours.attrs["dividends"] = {"2026-12-22": 5.0}
+    before = traded.index < day("2026-12-22")
+    share = 1 - 5.0 / traded.loc[day("2026-12-21"), "close"]
+    lowered = traded.copy()
+    lowered.loc[before, sources.PRICES] *= share
+    for daily in (lowered, traded):
+        for hole in ("2026-12-18", "2026-12-21", "2026-12-22"):            # before it, and the ex-dividend date itself
+            with clock(utc(12, 23, 23)), price_source(without(daily, hole), hours=hours):
+                got = sources.get_bars("AAPL", "2026-01-01")
+            assert np.isclose(got.loc[day(hole), "close"], daily.loc[day(hole), "close"]), hole
+
+
+def test_hourly_downloads_list_the_dividends_paid_in_them():
+    raw = hourly("2026-12-18", "America/New_York", (727.0, 727.5)).rename(columns=str.title)
+    raw["Dividends"] = [2.337, 0.0]
+    with mock.patch("yfinance.download", return_value=raw) as download:
+        got = sources._fetch_yfinance("SPY", "2026-12-10", "2026-12-24", "1Hour")
+    assert download.call_args.kwargs["actions"] is True
+    assert list(got.columns) == ["open", "high", "low", "close", "volume"]
+    assert got.attrs["dividends"] == {"2026-12-18": 2.337}
+
+
+def test_weekends_are_filled_only_for_what_trades_on_them():
+    """Futures open on Sunday evening, and Yahoo counts that as Monday's session."""
+    every_day, weekdays = bars(end="2026-12-22", every_day=True), bars(end="2026-12-22")
+    hours = pd.concat([hourly(f"2026-12-{d}", "UTC", (100.0, 101.0)) for d in (18, 19, 20, 21, 22)])
+    with clock(utc(12, 23, 12)), price_source(without(every_day, "2026-12-19"), hours=hours) as src:
+        assert sources.get_bars("BTC-USD", "2026-01-01").index.equals(every_day.index)
+        src["history"], src["asked_hours"] = weekdays, []
+        assert sources.get_bars("ES=F", "2026-01-01").index.equals(weekdays.index)
+        assert src["asked_hours"] == []
+
+
+# ─── Asking again ───────────────────────────────────────────────────────
 def test_a_close_the_source_has_not_published_yet_is_asked_for_again():
     """Without this, a download made a little too early would be kept until
     the next session: the next-morning delay again, by another road."""
@@ -263,7 +406,7 @@ def test_vix_stops_at_the_last_finished_new_york_session():
     history = bars(end="2026-12-23")
     asked = []
 
-    def download(start, end, fill_latest=False, quiet=False):
+    def download(start, end, quiet=False):
         asked.append(end)
         return history.copy()                       # today's part-made reading included
 
@@ -277,6 +420,16 @@ def test_vix_stops_at_the_last_finished_new_york_session():
         time["now"] = utc(12, 23, 22, 5)            # 17:05
         assert newest(macro_src.get_vix("2026-01-01", "2026-12-24")) == date(2026, 12, 23)
         assert asked == ["2026-12-23", "2026-12-24"]
+
+
+def test_a_day_yahoo_leaves_out_of_the_vix_is_built_too():
+    full = bars(end="2026-12-23")
+    with tempfile.TemporaryDirectory() as tmp, mock.patch.object(macro_src, "_CACHE_DIR", Path(tmp)), \
+            clock(utc(12, 23, 23)), \
+            price_source(without(full, "2026-12-22"), hours=new_york_hours(full, *WEEK)):
+        vix = macro_src.get_vix("2026-01-01", "2026-12-24")
+    assert vix.index.equals(full.index) and vix["vix_level"].tolist() == full["close"].tolist()
+    assert np.isclose(vix["vix_change"].iloc[-1], full["close"].iloc[-1] / full["close"].iloc[-6] - 1)
 
 
 if __name__ == "__main__":
