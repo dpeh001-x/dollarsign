@@ -168,7 +168,7 @@ chip_rows = [POPULAR[:5], POPULAR[5:]]
 for row in chip_rows:
     cols = st.columns(len(row))
     for col, (sym, name) in zip(cols, row):
-        col.button(name, key=f"chip_{sym}", on_click=_pick, args=(sym,), use_container_width=True)
+        col.button(name, key=f"chip_{sym}", on_click=_pick, args=(sym,), width="stretch")
 
 
 # ─── Low-risk stock finder (steady names at a sensible price — no ML) ───
@@ -261,7 +261,7 @@ def render_low_risk(res: lowrisk.LowRiskScreen) -> None:
             st.caption("Tap one for the full Long or Short? analysis:")
             picks = res.fair[:6]
             for col, sym in zip(st.columns(len(picks)), picks):
-                col.button(sym, key=f"lr_pick_{res.market}_{sym}", on_click=_pick, args=(sym,), use_container_width=True)
+                col.button(sym, key=f"lr_pick_{res.market}_{sym}", on_click=_pick, args=(sym,), width="stretch")
 
         if res.pricey:
             st.markdown("##### Low risk, but pricey right now")
@@ -299,7 +299,7 @@ def render_low_risk(res: lowrisk.LowRiskScreen) -> None:
             "Short-listed": t["gate_note"].where(~t["passes"], "✓ passes"),
         })
         st.dataframe(
-            all_df, use_container_width=True, hide_index=True, height=420,
+            all_df, width="stretch", hide_index=True, height=420,
             column_config={
                 "#": st.column_config.NumberColumn(help="Risk rank: 1 = steadiest stock in the index."),
                 "Price": st.column_config.NumberColumn(format=f"{mk.currency}%.2f"),
@@ -342,7 +342,7 @@ with st.expander("Find low-risk stocks", expanded=False):
         "Market", options=list(lowrisk.MARKETS), format_func=lambda k: lowrisk.MARKETS[k].label,
         horizontal=True, label_visibility="collapsed", key="lr_market",
     )
-    if lr_c2.button("Find low-risk stocks", key="lr_run", use_container_width=True):
+    if lr_c2.button("Find low-risk stocks", key="lr_run", width="stretch"):
         st.session_state.setdefault("lr_requested", set()).add(lr_market)
 
     if lr_market in st.session_state.get("lr_requested", set()):
@@ -708,7 +708,7 @@ def render_cone(df: pd.DataFrame, signal: str, confidence: float, cur: str, unit
     cone = simulate_cone(spot, daily_vol, win, direction)
 
     st.markdown(CONE_KEY_HTML, unsafe_allow_html=True)
-    st.altair_chart(cone_chart(df["close"].tail(60), cone, cur), use_container_width=True)
+    st.altair_chart(cone_chart(df["close"].tail(60), cone, cur), width="stretch")
     st.markdown(cone_table(cone, spot, cur, unit), unsafe_allow_html=True)
     st.caption(
         f"10,000 simulated price paths from the last close, sized to its recent swings "
@@ -778,7 +778,7 @@ if analyst and analyst.get("mean_target"):
         strokeDash=[6, 4], color="#fbbf24", strokeWidth=2
     ).encode(y="y:Q")
     chart = chart + target_rule
-st.altair_chart(chart.properties(height=220), use_container_width=True)
+st.altair_chart(chart.properties(height=220), width="stretch")
 if analyst and analyst.get("mean_target"):
     st.caption(f"— price (1y)  · · · analyst consensus target {cur}{analyst['mean_target']:,.2f}")
 

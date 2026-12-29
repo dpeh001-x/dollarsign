@@ -9,6 +9,7 @@ Run:
 """
 from __future__ import annotations
 
+import logging
 import sys
 import tempfile
 from contextlib import ExitStack, contextmanager
@@ -26,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import backtest
 import forecast
+import lowrisk
 import ml
 import regime
 import signal_log
@@ -307,6 +309,46 @@ def test_cone_lean_matches_the_win_rate():
     for cone in (up, down, flat):
         row = cone.iloc[-1]
         assert row["p5"] < row["p25"] < row["p50"] < row["p75"] < row["p95"]
+
+
+# ─── Streamlit's own API ────────────────────────────────────────────────
+def low_risk_result() -> lowrisk.LowRiskScreen:
+    """Two ranked stocks: enough to draw every part of the low-risk panel."""
+    numbers = {col: 0.1 for col in lowrisk._NUMERIC_COLS} | {"price": 100.0, "pe": 15.0}
+    row = numbers | {"name": "Steady Corp", "sector": "Utilities", "valuation": lowrisk.valuation_label(15.0),
+                     "passes": True, "gate_note": "", "selloffs_seen": 1, "selloffs_beaten": 1}
+    table = pd.DataFrame([row | {"risk_rank": 1}, row | {"risk_rank": 2}], index=["AAA", "BBB"])
+    return lowrisk.LowRiskScreen(
+        market="us", as_of="2026-12-18", table=table, benchmark=dict(numbers), median=dict(numbers),
+        selloffs=[lowrisk.Selloff("2026-01-05", "2026-02-05", -0.10, None)], fair=["AAA", "BBB"],
+    )
+
+
+def test_the_page_uses_nothing_streamlit_is_about_to_remove():
+    """Streamlit is not pinned, so an argument it has retired works, with a
+    warning in the server log, until a rebuild installs the version without it
+    and the page stops loading."""
+    warnings: list[str] = []
+    handler = logging.Handler()
+    handler.emit = lambda record: warnings.append(record.getMessage())
+    log = logging.getLogger("streamlit.deprecation_util")
+    log.addHandler(handler)
+    try:
+        with fake_world(make_bars(), proba=0.8), mock.patch.object(lowrisk, "screen", lambda *a, **k: low_risk_result()):
+            at = AppTest.from_file(str(APP), default_timeout=60)
+            at.session_state["sym_input"] = "TEST"
+            at.session_state["lr_requested"] = {"us"}
+            at.run()
+    finally:
+        log.removeHandler(handler)
+    assert not at.exception and not at.error, [e.value for e in [*at.exception, *at.error]]
+    # Every kind of element that takes a width was really drawn.
+    keys = {b.key for b in at.button}
+    assert {"lr_run", "lr_pick_us_AAA", "chip_SPY"} <= keys, keys
+    assert len(at.dataframe) == 1 and len(at.get("vega_lite_chart") or at.get("arrow_vega_lite_chart")) == 2
+    assert warnings == []
+    # Buttons accept this one without a warning, so the log alone would miss it there.
+    assert "use_container_width" not in APP.read_text(encoding="utf-8")
 
 
 if __name__ == "__main__":
