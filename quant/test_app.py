@@ -9,6 +9,7 @@ Run:
 """
 from __future__ import annotations
 
+import json
 import logging
 import sys
 import tempfile
@@ -32,6 +33,7 @@ import ml
 import regime
 import signal_log
 from data import analyst as analyst_src
+from data import earnings as earnings_src
 from data import macro as macro_src
 from data import sessions
 from data import sources
@@ -108,6 +110,7 @@ class FakeWalkForward:
         return pos
 
 
+NO_EARNINGS = pd.DatetimeIndex([], tz="UTC")
 PROVEN_EDGE = SimpleNamespace(metrics={"win_rate": 0.60, "sharpe": 1.0, "trades": 40, "total_return": 0.25})
 
 
@@ -119,12 +122,13 @@ def utc(day: int, hour: int, minute: int = 0) -> datetime:
 @contextmanager
 def fake_world(bars: pd.DataFrame | None, proba: float = 0.5, analyst=analyst_view()):
     """Patch everything app.py reaches outside itself. Yields a dict whose
-    "bars", "analyst" and "now" entries can be swapped between page loads.
+    "bars", "analyst", "earnings" and "now" entries can be swapped between page loads.
 
     With bars=None the real sources.get_bars is left in place, for tests that
     fake the download underneath it instead.
     """
-    world = {"bars": bars, "analyst": analyst, "now": utc(26, 12)}   # a Saturday after every fake bar
+    world = {"bars": bars, "analyst": analyst, "earnings": NO_EARNINGS,
+             "now": utc(26, 12)}                                     # a Saturday after every fake bar
     FakePredictor.proba, FakePredictor.fits, FakeWalkForward.runs = proba, 0, 0
     st.cache_data.clear()
     with ExitStack() as stack, tempfile.TemporaryDirectory() as tmp:
@@ -136,6 +140,7 @@ def fake_world(bars: pd.DataFrame | None, proba: float = 0.5, analyst=analyst_vi
         # The trend classifier is not under test; a fixed calm regime keeps its veto out of the way.
         patch(regime, "label", lambda df: df.assign(regime="ranging"))
         patch(analyst_src, "get_analyst_view", lambda sym: world["analyst"])
+        patch(earnings_src, "get_earnings_times", lambda sym: world["earnings"])
         patch(ml, "EnsemblePredictor", FakePredictor)
         patch(ml, "EnsembleWalkForward", FakeWalkForward)
         patch(backtest, "run", lambda *a, **k: PROVEN_EDGE)
@@ -365,6 +370,94 @@ def test_cone_width_does_not_shrink_after_one_calm_month():
     assert np.isnan(forecast.daily_volatility(price(usual[:10])))     # too short: the page says so
     with_gap = price(usual); with_gap.iloc[100] = np.nan
     assert forecast.daily_volatility(with_gap) > 0
+
+
+# ─── Earnings days in the cone ──────────────────────────────────────────
+def reports(*days: str) -> pd.DatetimeIndex:
+    """Announcements at 16:00 in New York, after the close: the next session moves."""
+    return pd.DatetimeIndex([f"{d} 16:00" for d in days]).tz_localize("America/New_York").tz_convert("UTC")
+
+
+PAST_REPORTS = ("2025-12-17", "2026-03-18", "2026-06-17", "2026-09-16", "2026-12-09")
+
+
+def jumpy_bars(jump: float = 0.08) -> pd.DataFrame:
+    """make_bars, with a move of `jump` up or down on the session after each of PAST_REPORTS."""
+    bars = make_bars()
+    for sign, day in zip((1, -1, 1, -1, 1), PAST_REPORTS):
+        after = bars.index > pd.Timestamp(day, tz="UTC")
+        bars.loc[after, ["open", "high", "low", "close"]] *= np.exp(sign * jump)
+    return bars
+
+
+def cone_chart_spec(at: AppTest) -> str:
+    """The Vega-Lite text of the page's last chart, the cone."""
+    return (at.get("vega_lite_chart") or at.get("arrow_vega_lite_chart"))[-1].proto.spec
+
+
+def range_after_30(text: str) -> float:
+    """Width of the 90% range after 30 sessions, in percent, from the table under the chart."""
+    row = text.split("After 30 trading days")[1].split("</tr>")[0]
+    low, high = row.split('class="lr-sub">')[3].split("</div>")[0].replace("%", "").split(" to ")
+    return float(high) - float(low)
+
+
+def test_the_range_widens_on_the_day_earnings_are_due():
+    with fake_world(jumpy_bars()) as world:
+        world["earnings"] = reports(*PAST_REPORTS, "2027-01-13")
+        due = load_page()
+        world["earnings"] = reports(*PAST_REPORTS)
+        st.cache_data.clear()
+        none_due = load_page()
+    text, quiet = page_text(due), page_text(none_due)
+    assert "Earnings are expected around Wed 13 Jan 2027." in text
+    assert "a move of about 8.0% on the day (as this stock did on its last 5 earnings days)" in text
+    assert "a day, leaving out earnings days)" in text
+    marks = lambda at: [m for m in json.loads(cone_chart_spec(at))["layer"] if m["mark"].get("text") == "Earnings"]
+    assert len(marks(due)) == 1 and marks(none_due) == []
+    assert "No earnings date is listed for the next 30 trading days." in quiet
+    assert range_after_30(text) > 1.5 * range_after_30(quiet) > 0
+
+
+def test_without_earnings_dates_the_page_says_what_is_missing():
+    with fake_world(jumpy_bars()) as world:
+        world["earnings"] = None                                      # the lookup failed
+        text = page_text(load_page())
+        assert "Earnings dates could not be loaded just now" in text and "After 30 trading days" in text
+        world["earnings"] = reports(*PAST_REPORTS, "2027-01-13")
+        assert "Earnings are expected around" in page_text(load_page())       # the failure was not remembered
+        world["earnings"] = NO_EARNINGS                               # a fund: nothing to say
+        st.cache_data.clear()
+        assert "arnings" not in page_text(load_page())
+
+
+def test_a_stock_with_few_past_reports_gets_a_typical_earnings_day():
+    with fake_world(make_bars()) as world:
+        world["earnings"] = reports("2026-09-16", "2027-01-13")
+        text = page_text(load_page())
+    assert "a guess from other stocks, because too few of its past earnings days are known" in text
+
+
+def test_past_earnings_days_size_the_next_one_and_not_the_ordinary_days():
+    closes = jumpy_bars()["close"]
+    past = earnings_src.past_sessions("TEST", reports(*PAST_REPORTS), closes.index)
+    ordinary, jumps_in = forecast.daily_volatility(closes, past), forecast.daily_volatility(closes)
+    assert np.isclose(ordinary, forecast.daily_volatility(make_bars()["close"], past), rtol=0.01)     # the jumps leave no trace
+    assert jumps_in > 1.5 * ordinary
+    size, seen = forecast.earnings_day_volatility(closes, past, ordinary)
+    assert seen == 5 and 0.075 < size < 0.085
+    assert forecast.earnings_day_volatility(closes, past[:3], ordinary) == (forecast.EARNINGS_DAY_MULTIPLE * ordinary, 0)
+
+
+def test_an_earnings_day_widens_the_cone_from_that_day_and_keeps_the_lean():
+    plain = forecast.simulate_cone(100.0, 0.01, 0.60, "long")
+    due = forecast.simulate_cone(100.0, 0.01, 0.60, "long", day_vols={6: 0.05})
+    width = lambda cone, day: np.log(cone["p95"] / cone["p5"]).iloc[day]
+    assert width(due, 5) / width(plain, 5) < 1.05 and width(due, 6) / width(plain, 6) > 1.9
+    # 6 of 10 paths are up at the horizon, whatever the days in it are like: 4 of 10 are below the last close.
+    horizon = np.log(due.iloc[forecast.EDGE_HORIZON_DAYS] / 100.0)
+    spread = np.sqrt(9 * 0.01 ** 2 + 0.05 ** 2)
+    assert np.isclose(horizon["p50"], spread * 0.2533, atol=0.002)            # 0.2533: 60% of a normal curve lies below it
 
 
 # ─── Streamlit's own API ────────────────────────────────────────────────

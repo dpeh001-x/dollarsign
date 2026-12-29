@@ -3,8 +3,9 @@
 No one can read the future. What CAN be done: simulate thousands of
 plausible price paths whose drift is tilted by the model's *measured*
 edge (live-calibrated win rate, see signal_log.py) and whose dispersion
-matches realized volatility (see daily_volatility). The output is a probability cone: "90% of
-simulated futures land inside this fan."
+matches realized volatility (see daily_volatility), with a larger move on days
+the company is due to report earnings (see earnings_day_volatility). The output
+is a probability cone: "90% of simulated futures land inside this fan."
 
 Drift construction (median-calibrated — exact coherence with the win rate):
   Paths are simulated on log-returns WITHOUT the GBM Ito correction, i.e.
@@ -41,15 +42,49 @@ PERCENTILES = [5, 25, 50, 75, 95]
 # the average of the three it is 90.1% and 88.8%. (Bitcoin: 78% and 83%.)
 VOL_WINDOWS = (20, 60, 250)
 
+# An earnings day moves a share several times as far as an ordinary one, so it
+# gets a size of its own: that of the stock's last EARNINGS_DAYS earnings days.
+# Over 127 US stocks in 2023-2026, the "90%" band 10 sessions ahead used to
+# hold 76% of what happened when earnings fell inside it and 93% when they did
+# not; it now holds 88% and 91%, and is no wider on average. (82 Hong Kong
+# stocks: 87% and 91%, now 90% and 91%.) The rule was chosen on 2016-2022.
+EARNINGS_DAYS = 12
+# With fewer past earnings days than this, the size is taken to be this many
+# ordinary days' moves: the average for US stocks in 2016-2022, not counting
+# the largest 2%.
+MIN_EARNINGS_DAYS = 4
+EARNINGS_DAY_MULTIPLE = 2.8
 
-def daily_volatility(close: pd.Series) -> float:
+
+def _moves(close: pd.Series) -> pd.Series:
+    return np.log(close.dropna()).diff().dropna()
+
+
+def daily_volatility(close: pd.Series, earnings_days: pd.DatetimeIndex | None = None) -> float:
     """Typical size of one session's move, as a log return: the root of the
     average variance over VOL_WINDOWS. A window longer than the history uses
-    what there is. NaN when there are fewer sessions than the shortest one."""
-    moves = np.log(close.dropna()).diff().dropna()
+    what there is. NaN when there are fewer sessions than the shortest one.
+
+    The sessions in `earnings_days` are left out. One of them would otherwise
+    widen every day of the range for a year."""
+    moves = _moves(close)
     if len(moves) < min(VOL_WINDOWS):
         return float("nan")
+    if earnings_days is not None:
+        moves = moves.mask(moves.index.isin(earnings_days))
     return float(np.sqrt(np.mean([moves.iloc[-n:].var() for n in VOL_WINDOWS])))
+
+
+def earnings_day_volatility(close: pd.Series, earnings_days: pd.DatetimeIndex, ordinary: float) -> tuple[float, int]:
+    """(size, seen): the typical size of an earnings day's move, as a log
+    return, and how many past ones it rests on. `ordinary` is the size of an
+    ordinary day's; when too few earnings days are known the answer is a
+    multiple of it, and `seen` is 0."""
+    moves = _moves(close)
+    past = moves[moves.index.isin(earnings_days)].iloc[-EARNINGS_DAYS:]
+    if len(past) < MIN_EARNINGS_DAYS:
+        return EARNINGS_DAY_MULTIPLE * ordinary, 0
+    return float(np.sqrt((past ** 2).mean())), len(past)
 
 
 def simulate_cone(
@@ -60,11 +95,18 @@ def simulate_cone(
     days: int = 30,
     n_paths: int = 10_000,
     seed: int = 42,
+    day_vols: dict[int, float] | None = None,
 ) -> pd.DataFrame:
     """Simulate GBM paths with edge-tilted drift. Returns DataFrame indexed
-    by day (0..days) with columns p5, p25, p50, p75, p95 (price levels)."""
+    by day (0..days) with columns p5, p25, p50, p75, p95 (price levels).
+
+    `day_vols` gives single days a volatility of their own, {day: vol}, the
+    first simulated day being 1: earnings days, in this app."""
     rng = np.random.default_rng(seed)
-    sigma_h = daily_vol * np.sqrt(EDGE_HORIZON_DAYS)
+    vols = np.full(max(days, EDGE_HORIZON_DAYS), float(daily_vol))
+    for day, vol in (day_vols or {}).items():
+        vols[day - 1] = vol
+    sigma_h = np.sqrt((vols[:EDGE_HORIZON_DAYS] ** 2).sum())
 
     if direction in ("long", "short"):
         p = float(np.clip(win_prob, 0.02, 0.98))   # never silently zero the edge
@@ -78,7 +120,7 @@ def simulate_cone(
     # Median-calibrated log-return draws (no Ito term): drift only during the
     # edge window, exactly-flat median afterwards, P(10d move) == win_prob.
     drifts = np.array([mu_daily_edge if d < EDGE_HORIZON_DAYS else 0.0 for d in range(days)])
-    shocks = rng.normal(0.0, daily_vol, size=(n_paths, days))
+    shocks = rng.normal(0.0, vols[:days], size=(n_paths, days))
     log_paths = np.cumsum(drifts[None, :] + shocks, axis=1)
     prices = spot * np.exp(np.hstack([np.zeros((n_paths, 1)), log_paths]))
 
@@ -160,17 +202,24 @@ def forecast_ticker(ticker: str, direction: str, conf: float, days: int = 30) ->
     from datetime import date, timedelta
     import indicators
     import signal_log
-    from data import sources
+    from data import earnings, sources
 
     df = sources.get_bars(ticker, (date.today() - timedelta(days=2 * 365)).isoformat(), use_cache=True)
     df = indicators.attach_all(df)
     spot = float(df["close"].iloc[-1])
-    daily_vol = daily_volatility(df["close"])
+    times = earnings.get_earnings_times(ticker) if earnings.reports_earnings(ticker) else None
+    past, coming = None, {}
+    if times is not None:
+        ahead = pd.bdate_range(df.index[-1], periods=days + 1)[1:]      # the dates plot_cone draws
+        past = earnings.past_sessions(ticker, times, df.index)
+        coming = earnings.coming_sessions(ticker, times, df.index[-1], ahead)
+    daily_vol = daily_volatility(df["close"], past)
     if not np.isfinite(daily_vol) or daily_vol <= 0:
         daily_vol = 0.012
+    day_vols = {n: earnings_day_volatility(df["close"], past, daily_vol)[0] for n in coming}
 
     win = signal_log.get_calibrated_win(conf) if direction in ("long", "short") else 0.5
-    cone = simulate_cone(spot, daily_vol, win, direction, days=days)
+    cone = simulate_cone(spot, daily_vol, win, direction, days=days, day_vols=day_vols)
     summary = cone_summary(cone, spot)
     png = plot_cone(ticker, df["close"], cone, direction, win)
     return cone, summary, png
