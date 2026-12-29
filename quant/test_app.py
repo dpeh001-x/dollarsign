@@ -9,10 +9,11 @@ Run:
 """
 from __future__ import annotations
 
+import logging
 import sys
 import tempfile
 from contextlib import ExitStack, contextmanager
-from datetime import date
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -26,11 +27,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import backtest
 import forecast
+import lowrisk
 import ml
 import regime
 import signal_log
 from data import analyst as analyst_src
 from data import macro as macro_src
+from data import sessions
 from data import sources
 
 APP = Path(__file__).resolve().parent / "app.py"
@@ -104,19 +107,25 @@ class FakeWalkForward:
 PROVEN_EDGE = SimpleNamespace(metrics={"win_rate": 0.60, "sharpe": 1.0, "trades": 40, "total_return": 0.25})
 
 
+def utc(day: int, hour: int, minute: int = 0) -> datetime:
+    """A moment in December 2026, the month every fake bar here lives in."""
+    return datetime(2026, 12, day, hour, minute, tzinfo=timezone.utc)
+
+
 @contextmanager
 def fake_world(bars: pd.DataFrame | None, proba: float = 0.5, analyst=analyst_view()):
     """Patch everything app.py reaches outside itself. Yields a dict whose
-    "bars" and "analyst" entries can be swapped between page loads.
+    "bars", "analyst" and "now" entries can be swapped between page loads.
 
     With bars=None the real sources.get_bars is left in place, for tests that
     fake the download underneath it instead.
     """
-    world = {"bars": bars, "analyst": analyst}
+    world = {"bars": bars, "analyst": analyst, "now": utc(26, 12)}   # a Saturday after every fake bar
     FakePredictor.proba, FakePredictor.fits, FakeWalkForward.runs = proba, 0, 0
     st.cache_data.clear()
     with ExitStack() as stack, tempfile.TemporaryDirectory() as tmp:
         patch = lambda obj, name, new: stack.enter_context(mock.patch.object(obj, name, new))
+        patch(sessions, "now_utc", lambda: world["now"])
         if bars is not None:
             patch(sources, "get_bars", lambda *a, **k: world["bars"].copy())
         patch(macro_src, "get_vix", lambda *a, **k: pd.DataFrame(columns=["vix_level", "vix_change"]))
@@ -168,28 +177,52 @@ def test_new_prices_replace_the_old_ones_and_are_rescored():
         assert (FakePredictor.fits, FakeWalkForward.runs) == (6, 2)   # new data: scored again
 
 
-def test_a_new_day_brings_new_prices_through_the_file_cache():
-    """End to end with the real per-day price files: one download a day, and
-    the next day's page shows the next day's close."""
-    history = make_bars(end="2026-12-22")
-    downloads = []
+@contextmanager
+def yahoo_serving(history: pd.DataFrame):
+    """The real sources.get_bars over a temporary cache folder, with the
+    download replaced by one that serves `history`. Yields the list of `end`
+    dates it was asked for."""
+    asked = []
 
     def download(symbol, start, end, timeframe="1Day"):
-        downloads.append(end)
-        return history[history.index < pd.Timestamp(end, tz="UTC")].copy()   # Yahoo's `end` is exclusive
+        asked.append(end)
+        assert timeframe == "1Day"                      # the daily bars are complete: no hourly ones needed
+        return history[history.index < pd.Timestamp(end, tz="UTC")].copy()   # Yahoo leaves the `end` day out
 
-    with fake_world(bars=None), tempfile.TemporaryDirectory() as tmp, \
+    with tempfile.TemporaryDirectory() as tmp, \
             mock.patch.object(sources, "CACHE_DIR", Path(tmp)), \
+            mock.patch.object(sources, "SOURCE_ORDER_AUTO", ("yfinance",)), \
             mock.patch.object(sources, "_fetch_yfinance", download):
-        with mock.patch.object(sources, "today_utc", lambda: date(2026, 12, 22)):
-            assert "Close on Mon 21 Dec 2026" in page_text(load_page("0001.HK"))
-            load_page("0001.HK")
-            assert downloads == ["2026-12-22"]                  # second load read the day's file
-            assert FakeWalkForward.runs == 1
-        with mock.patch.object(sources, "today_utc", lambda: date(2026, 12, 23)):
-            assert "Close on Tue 22 Dec 2026" in page_text(load_page("0001.HK"))
-            assert downloads == ["2026-12-22", "2026-12-23"]
-            assert FakeWalkForward.runs == 2                    # and the new prices were scored
+        yield asked
+
+
+def test_hong_kong_close_shows_the_same_afternoon():
+    """Wednesday 23 Dec in Hong Kong: Tuesday's close while the market is open,
+    Wednesday's from 16:55, and the same page the next morning."""
+    with fake_world(bars=None) as world, yahoo_serving(make_bars(end="2026-12-23")) as asked:
+        world["now"] = utc(23, 3)                       # 11:00 in Hong Kong, market open
+        assert "Close on Tue 22 Dec 2026" in page_text(load_page("0001.HK"))
+        load_page("0001.HK")
+        assert asked == ["2026-12-23"]                  # the second load read the file
+        assert FakeWalkForward.runs == 1
+
+        world["now"] = utc(23, 9)                       # 17:00 in Hong Kong, market shut
+        assert "Close on Wed 23 Dec 2026" in page_text(load_page("0001.HK"))
+        assert asked == ["2026-12-23", "2026-12-24"]
+        assert FakeWalkForward.runs == 2                # the new close was scored
+
+        world["now"] = utc(24, 0, 30)                   # 08:30 on Thursday, before the open
+        assert "Close on Wed 23 Dec 2026" in page_text(load_page("0001.HK"))
+        assert len(asked) == 2 and FakeWalkForward.runs == 2   # nothing new to fetch or score
+
+
+def test_new_york_close_shows_that_evening():
+    with fake_world(bars=None) as world, yahoo_serving(make_bars(end="2026-12-22")) as asked:
+        world["now"] = utc(22, 21, 30)                  # 16:30 in New York: shut, but not settled
+        assert "Close on Mon 21 Dec 2026" in page_text(load_page("TEST"))
+        world["now"] = utc(22, 22, 5)                   # 17:05 in New York
+        assert "Close on Tue 22 Dec 2026" in page_text(load_page("TEST"))
+        assert asked == ["2026-12-22", "2026-12-23"]
 
 
 def test_failed_analyst_lookup_is_tried_again_on_the_next_load():
@@ -218,6 +251,7 @@ def test_latest_row_without_prices_is_not_a_bar():
     placeholder = next_day(bars, close=float("nan"))
     assert placeholder["close"].isna().iloc[-1]
     with tempfile.TemporaryDirectory() as tmp, \
+            mock.patch.object(sessions, "now_utc", lambda: utc(26, 12)), \
             mock.patch.object(sources, "CACHE_DIR", Path(tmp)), \
             mock.patch.object(sources, "_fetch_yfinance", lambda *a, **k: placeholder.copy()):
         fresh = sources.get_bars("0001.HK", "2026-01-01", "2026-12-22")
@@ -275,6 +309,46 @@ def test_cone_lean_matches_the_win_rate():
     for cone in (up, down, flat):
         row = cone.iloc[-1]
         assert row["p5"] < row["p25"] < row["p50"] < row["p75"] < row["p95"]
+
+
+# ─── Streamlit's own API ────────────────────────────────────────────────
+def low_risk_result() -> lowrisk.LowRiskScreen:
+    """Two ranked stocks: enough to draw every part of the low-risk panel."""
+    numbers = {col: 0.1 for col in lowrisk._NUMERIC_COLS} | {"price": 100.0, "pe": 15.0}
+    row = numbers | {"name": "Steady Corp", "sector": "Utilities", "valuation": lowrisk.valuation_label(15.0),
+                     "passes": True, "gate_note": "", "selloffs_seen": 1, "selloffs_beaten": 1}
+    table = pd.DataFrame([row | {"risk_rank": 1}, row | {"risk_rank": 2}], index=["AAA", "BBB"])
+    return lowrisk.LowRiskScreen(
+        market="us", as_of="2026-12-18", table=table, benchmark=dict(numbers), median=dict(numbers),
+        selloffs=[lowrisk.Selloff("2026-01-05", "2026-02-05", -0.10, None)], fair=["AAA", "BBB"],
+    )
+
+
+def test_the_page_uses_nothing_streamlit_is_about_to_remove():
+    """Streamlit is not pinned, so an argument it has retired works, with a
+    warning in the server log, until a rebuild installs the version without it
+    and the page stops loading."""
+    warnings: list[str] = []
+    handler = logging.Handler()
+    handler.emit = lambda record: warnings.append(record.getMessage())
+    log = logging.getLogger("streamlit.deprecation_util")
+    log.addHandler(handler)
+    try:
+        with fake_world(make_bars(), proba=0.8), mock.patch.object(lowrisk, "screen", lambda *a, **k: low_risk_result()):
+            at = AppTest.from_file(str(APP), default_timeout=60)
+            at.session_state["sym_input"] = "TEST"
+            at.session_state["lr_requested"] = {"us"}
+            at.run()
+    finally:
+        log.removeHandler(handler)
+    assert not at.exception and not at.error, [e.value for e in [*at.exception, *at.error]]
+    # Every kind of element that takes a width was really drawn.
+    keys = {b.key for b in at.button}
+    assert {"lr_run", "lr_pick_us_AAA", "chip_SPY"} <= keys, keys
+    assert len(at.dataframe) == 1 and len(at.get("vega_lite_chart") or at.get("arrow_vega_lite_chart")) == 2
+    assert warnings == []
+    # Buttons accept this one without a warning, so the log alone would miss it there.
+    assert "use_container_width" not in APP.read_text(encoding="utf-8")
 
 
 if __name__ == "__main__":
