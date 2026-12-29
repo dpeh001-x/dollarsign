@@ -93,15 +93,19 @@ class FakePredictor:
 
 
 class FakeWalkForward:
-    """Stands in for ml.EnsembleWalkForward and counts runs; backtest.run is faked alongside."""
+    """Stands in for ml.EnsembleWalkForward and counts runs; backtest.run is faked alongside.
+    It is long on the bars listed in `long_at`, counted from the first."""
     runs = 0
+    long_at: tuple[int, ...] = ()
 
     def __init__(self, **_):
         pass
 
     def positions(self, df, macro_df=None) -> pd.Series:
         type(self).runs += 1
-        return pd.Series(0.0, index=df.index)
+        pos = pd.Series(0.0, index=df.index)
+        pos.iloc[list(self.long_at)] = 1.0
+        return pos
 
 
 PROVEN_EDGE = SimpleNamespace(metrics={"win_rate": 0.60, "sharpe": 1.0, "trades": 40, "total_return": 0.25})
@@ -275,11 +279,40 @@ def test_buy_draws_the_cone_leaning_up():
     assert "right about 62% of the time (in back-tests" in text                   # the prior for 60% confidence
 
 
-def test_sell_draws_the_cone_leaning_down():
-    with fake_world(make_bars(), proba=0.2, analyst=analyst_view(-20.0)):
+def test_a_lean_down_is_a_hold_and_never_a_sell():
+    """As strong a down call as there is: the model, analysts and past trades all agree."""
+    with fake_world(make_bars(), proba=0.05, analyst=analyst_view(-20.0)):
+        at = load_page()
+    text = page_text(at)
+    assert '<div class="big-signal">HOLD</div>' in text and '<div class="big-signal">SELL</div>' not in text
+    assert "leans down, but that is not a reason to sell" in text
+    assert "this is not a signal to sell" in text and "Stop loss" not in text
+    assert RANGE_EXPANDER.format(unit="trading days") in expander_labels(at) and "No lean either way" in text
+
+
+def test_buy_is_shown_next_to_how_often_the_stock_rises_anyway():
+    """A steady climber with one dip: 100 of its last 200 bars are enough to count by hand."""
+    bars = make_bars(n=700)
+    path = np.r_[np.linspace(100, 150, 600), np.linspace(149, 130, 50), np.linspace(131, 160, 50)]
+    bars[["open", "high", "low", "close"]] = np.c_[path, path * 1.001, path * 0.999, path]
+    tested = path[500:]                                       # the first 500 only train the model
+    rose = tested[10:] > tested[:-10]
+    ups = (505, 510, 600, 695)                                # up, up, down, and one whose outcome is not known yet
+    with fake_world(bars, proba=0.8), mock.patch.object(FakeWalkForward, "long_at", ups):
         text = page_text(load_page())
-    assert '<div class="big-signal">SELL</div>' in text
-    assert "the paths lean down" in text
+    assert '<div class="big-signal">BUY</div>' in text
+    since = bars.index[500]
+    assert f"On any day since {since:%B %Y}, TEST was higher 10 trading days later {rose.mean()*100:.0f}% of the time." in text
+    assert "After the model leaned up: 67%." in text          # two of the three with a known outcome
+    assert f"The stock rose {rose.mean()*100:.0f}% of the time anyway." in text          # under the chart too
+    assert f"Simply holding it returned {(tested[-1] / tested[0] - 1)*100:+.1f}%" in text
+
+
+def test_the_page_claims_no_proven_edge():
+    for proba in (0.8, 0.5, 0.05):
+        with fake_world(make_bars(), proba=proba):
+            text = page_text(load_page()).lower()
+        assert not [w for w in ("verified", "proven", "win rate") if w in text], proba
 
 
 def test_hold_keeps_an_unleaning_range_in_an_expander():
@@ -289,6 +322,15 @@ def test_hold_keeps_an_unleaning_range_in_an_expander():
     assert '<div class="big-signal">HOLD</div>' in text
     assert RANGE_EXPANDER.format(unit="trading days") in expander_labels(at)
     assert "No lean either way" in text and "lean up" not in text and "lean down" not in text
+
+
+def test_up_calls_are_counted_from_known_outcomes_only():
+    close = pd.Series([1.0, 2.0, 3.0, 2.0, 1.0, 2.0])
+    longs = lambda *at: pd.Series([1.0 if i in at else 0.0 for i in range(6)])
+    # two bars later: up, equal, down, equal, then two not known yet
+    assert backtest.rise_rates(close, longs(0, 2, 5), 2) == {"any_day": 0.25, "after_up": 0.5, "up_days": 2}
+    assert backtest.rise_rates(close, -longs(0), 2)["after_up"] is None        # a down call is not an up call
+    assert backtest.rise_rates(close.iloc[:2], longs(0), 2) == {"any_day": None, "after_up": None, "up_days": 0}
 
 
 def test_symbols_that_trade_at_weekends_count_calendar_days():
@@ -309,6 +351,20 @@ def test_cone_lean_matches_the_win_rate():
     for cone in (up, down, flat):
         row = cone.iloc[-1]
         assert row["p5"] < row["p25"] < row["p50"] < row["p75"] < row["p95"]
+
+
+def test_cone_width_does_not_shrink_after_one_calm_month():
+    """A calm month says little about the next one: the width also counts the past quarter and year."""
+    rng = np.random.default_rng(5)
+    price = lambda moves: pd.Series(100.0 * np.exp(np.cumsum(moves)))
+    usual, calm = rng.normal(0, 0.02, 280), rng.normal(0, 0.005, 20)
+    before, after = forecast.daily_volatility(price(usual)), forecast.daily_volatility(price(np.r_[usual, calm]))
+    assert 0.017 < before < 0.023
+    assert 2 * 0.005 < after < before                                 # narrower, but far from the calm month's 0.005
+    assert forecast.daily_volatility(price(usual[:40])) > 0.012       # a short history uses what there is
+    assert np.isnan(forecast.daily_volatility(price(usual[:10])))     # too short: the page says so
+    with_gap = price(usual); with_gap.iloc[100] = np.nan
+    assert forecast.daily_volatility(with_gap) > 0
 
 
 # ─── Streamlit's own API ────────────────────────────────────────────────

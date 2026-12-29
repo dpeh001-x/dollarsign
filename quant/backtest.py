@@ -157,6 +157,22 @@ def _compute_metrics(net_ret: pd.Series, equity: pd.Series, trades: pd.DataFrame
     }
 
 
+def rise_rates(close: pd.Series, positions: pd.Series, sessions: int) -> dict:
+    """How often the price was higher `sessions` later: on any day, and on the
+    days the model was long. A win rate says nothing without the first number,
+    because most stocks rise more often than they fall.
+
+    Days whose outcome is not known yet are left out. A rate is None when it
+    has no days to count.
+    """
+    later = close.shift(-sessions)
+    known = later.notna()
+    rose = later > close
+    long = known & (positions.reindex(close.index).fillna(0) > 0)
+    rate = lambda days: float(rose[days].mean()) if days.any() else None
+    return {"any_day": rate(known), "after_up": rate(long), "up_days": int(long.sum())}
+
+
 def buy_and_hold(df: pd.DataFrame, **kwargs) -> BacktestResult:
     """Reference benchmark: always long."""
     pos = pd.Series(1.0, index=df.index)
