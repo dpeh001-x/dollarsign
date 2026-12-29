@@ -311,6 +311,20 @@ def test_cone_lean_matches_the_win_rate():
         assert row["p5"] < row["p25"] < row["p50"] < row["p75"] < row["p95"]
 
 
+def test_cone_width_does_not_shrink_after_one_calm_month():
+    """A calm month says little about the next one: the width also counts the past quarter and year."""
+    rng = np.random.default_rng(5)
+    price = lambda moves: pd.Series(100.0 * np.exp(np.cumsum(moves)))
+    usual, calm = rng.normal(0, 0.02, 280), rng.normal(0, 0.005, 20)
+    before, after = forecast.daily_volatility(price(usual)), forecast.daily_volatility(price(np.r_[usual, calm]))
+    assert 0.017 < before < 0.023
+    assert 2 * 0.005 < after < before                                 # narrower, but far from the calm month's 0.005
+    assert forecast.daily_volatility(price(usual[:40])) > 0.012       # a short history uses what there is
+    assert np.isnan(forecast.daily_volatility(price(usual[:10])))     # too short: the page says so
+    with_gap = price(usual); with_gap.iloc[100] = np.nan
+    assert forecast.daily_volatility(with_gap) > 0
+
+
 # ─── Streamlit's own API ────────────────────────────────────────────────
 def low_risk_result() -> lowrisk.LowRiskScreen:
     """Two ranked stocks: enough to draw every part of the low-risk panel."""

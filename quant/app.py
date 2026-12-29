@@ -684,7 +684,7 @@ def cone_table(cone: pd.DataFrame, spot: float, cur: str, unit: str) -> str:
 def render_cone(df: pd.DataFrame, signal: str, confidence: float, cur: str, unit: str) -> None:
     """Draw the fan. It leans only when there is a BUY or SELL to lean on."""
     spot = float(df["close"].iloc[-1])
-    daily_vol = float(df["vol_20"].iloc[-1]) / (252 ** 0.5)   # vol_20 is annualised
+    daily_vol = forecast.daily_volatility(df["close"])
     if not (daily_vol > 0):                                    # also catches NaN
         st.caption("Not enough recent price history to simulate a range.")
         return
@@ -711,7 +711,7 @@ def render_cone(df: pd.DataFrame, signal: str, confidence: float, cur: str, unit
     st.altair_chart(cone_chart(df["close"].tail(60), cone, cur), width="stretch")
     st.markdown(cone_table(cone, spot, cur, unit), unsafe_allow_html=True)
     st.caption(
-        f"10,000 simulated price paths from the last close, sized to its recent swings "
+        f"10,000 simulated price paths from the last close, sized to its swings over the past month, quarter and year "
         f"(about {daily_vol * 100:.1f}% a day). {lean} A range of possibilities, not a prediction."
     )
 
