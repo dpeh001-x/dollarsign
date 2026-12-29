@@ -10,7 +10,8 @@ and crypto (BTC-USD).
 
 Shows three things:
   1. Trend (regime classifier + 20-day slope)
-  2. Buy / Sell / Hold (ML model, gated by verified edge + trend + analysts)
+  2. Buy / Hold (ML model, gated by its past trades + trend + analysts), next to
+     how often the stock rises anyway. There is no Sell: see gated_signal.
   3. Target price (Wall Street analyst consensus with gauge)
 
 Under the recommendation: a probability cone (forecast.py), a fan of simulated
@@ -64,7 +65,6 @@ st.markdown(
         text-align: center;
     }
     .buy   { background: #052e1a; border: 2px solid #16a34a; color: #86efac; }
-    .sell  { background: #2e0505; border: 2px solid #dc2626; color: #fca5a5; }
     .hold  { background: #1a1a1a; border: 2px solid #6b7280; color: #d1d5db; }
     .big-signal   { font-size: 52px; font-weight: 800; letter-spacing: 2px; }
     .big-caption  { font-size: 14px; opacity: 0.85; margin-top: 6px; }
@@ -367,14 +367,18 @@ if not symbol:
 
 MIN_CONFIDENCE = 0.25
 
-# Proven-edge gate: BUY/SELL only fires if the walk-forward backtest on THIS
-# symbol historically cleared these bars.
+# BUY only fires if the walk-forward backtest on THIS symbol cleared these bars.
+# They keep out symbols the model has done badly on. Clearing them is not proof
+# of an edge, so the page does not say so: replayed over 24 US and Hong Kong
+# stocks, 2019-2026, stocks did no better while their record cleared the bars
+# than while it did not.
 MIN_EDGE_WINRATE = 0.55
 MIN_EDGE_TRADES = 15
 MIN_EDGE_SHARPE = 0.3
 
 # 4 years: ~1000 bars → 500 to train walk-forward + ~500 out-of-sample to verify.
 HISTORY = timedelta(days=4 * 365)
+TRAIN_SESSIONS = 500
 
 
 def data_window(sym: str) -> tuple[str, str]:
@@ -470,11 +474,19 @@ def get_ml_signal(df: pd.DataFrame, macro_df: pd.DataFrame | None) -> dict:
 @st.cache_data(show_spinner=False, ttl=MODEL_CACHE_TTL_SECONDS, max_entries=CACHE_MAX_ENTRIES)
 def _walk_forward(df: pd.DataFrame, macro_df: pd.DataFrame | None) -> dict:
     """Cached on the contents of `df` and `macro_df`. Raises when it cannot run."""
-    wf = ml.EnsembleWalkForward(train_size=500, step_size=60)
+    wf = ml.EnsembleWalkForward(train_size=TRAIN_SESSIONS, step_size=60)
     positions = wf.positions(df, macro_df=macro_df)
     result = backtest.run(df, positions, fee_bps=1.0, slippage_bps=1.0)
     m = result.metrics
+    # What the page shows: the up calls only, over the sessions the model was
+    # tested on, next to the same stock without the model.
+    tested = df.iloc[TRAIN_SESSIONS:]
+    ups = positions.reindex(tested.index).fillna(0).clip(lower=0)
     return {
+        "since": tested.index[0],
+        **backtest.rise_rates(tested["close"], ups, forecast.EDGE_HORIZON_DAYS),
+        "up_return": float(backtest.run(tested, ups, fee_bps=1.0, slippage_bps=1.0).metrics.get("total_return", 0.0)),
+        "hold_return": float(tested["close"].iloc[-1] / tested["close"].iloc[0] - 1),
         "win_rate": float(m.get("win_rate", 0.0)),
         "sharpe": float(m.get("sharpe", 0.0)),
         "trades": int(m.get("trades", 0)),
@@ -483,8 +495,8 @@ def _walk_forward(df: pd.DataFrame, macro_df: pd.DataFrame | None) -> dict:
 
 
 def check_edge(df: pd.DataFrame, macro_df: pd.DataFrame | None) -> dict | None:
-    """Walk-forward backtest on this exact symbol: does the model actually
-    have a historical edge here? None = can't verify = don't trade."""
+    """How the model has done on this exact symbol, on days it had not seen.
+    None = can't tell = no BUY."""
     try:
         return _walk_forward(df, macro_df)
     except Exception:
@@ -515,49 +527,61 @@ def gated_signal(
     edge: dict | None,
     trend_label: str,
 ) -> tuple[str, str, str]:
-    """All gates: confidence, proven edge, trend veto, analyst consensus.
-    Any gate failure → HOLD, because an unverified signal is how money gets lost."""
+    """BUY when the model leans up and every gate passes: confidence, its past
+    trades here, trend, analyst consensus. Otherwise HOLD.
+
+    A lean down is a HOLD too. Replayed over 24 US and Hong Kong stocks,
+    2019-2026, SELL calls that passed every gate were right 49% of the time
+    after 10 sessions and 46% after 30, and lost money on average.
+    """
     ml_dir = ml_sig.get("signal", "flat")
     conf = ml_sig.get("confidence", 0.0)
 
     if ml_dir == "flat":
-        return "HOLD", "hold", "Model has no directional edge right now"
-
-    if conf < MIN_CONFIDENCE:
-        return "HOLD", "hold", f"Model confidence {conf*100:.0f}% below {MIN_CONFIDENCE*100:.0f}% threshold — not worth the risk"
-
-    if edge is None:
-        return "HOLD", "hold", "Not enough history to verify the model works on this symbol — refusing to guess"
-    if edge["trades"] < MIN_EDGE_TRADES:
-        return "HOLD", "hold", f"Only {edge['trades']} historical trades on this symbol — sample too small to trust"
-    if edge["win_rate"] < MIN_EDGE_WINRATE or edge["sharpe"] < MIN_EDGE_SHARPE:
+        return "HOLD", "hold", "The model does not lean either way right now"
+    if ml_dir == "short":
         return "HOLD", "hold", (
-            f"Model's track record here is weak ({edge['win_rate']*100:.0f}% win rate, "
-            f"Sharpe {edge['sharpe']:.2f}) — it has no proven edge on {symbol}"
+            "The model leans down, but that is not a reason to sell: "
+            "in testing, its down calls were right less than half of the time"
         )
 
-    if ml_dir == "long" and trend_label in ("STRONG DOWNTREND", "VOLATILE / CRASHING"):
-        return "HOLD", "hold", "Model bullish but price is in a strong downtrend — not catching falling knives"
-    if ml_dir == "short" and trend_label == "STRONG UPTREND":
-        return "HOLD", "hold", "Model bearish but price is in a strong uptrend — not fighting momentum"
+    if conf < MIN_CONFIDENCE:
+        return "HOLD", "hold", (
+            f"The model leans up, but only weakly ({conf*100:.0f}% confidence; a BUY needs {MIN_CONFIDENCE*100:.0f}%)"
+        )
 
+    if edge is None:
+        return "HOLD", "hold", "The model leans up, but there is not enough price history to check how it has done here"
+    if edge["trades"] < MIN_EDGE_TRADES:
+        return "HOLD", "hold", f"The model leans up, but it has only {edge['trades']} past trades here, too few to judge it by"
+    if edge["win_rate"] < MIN_EDGE_WINRATE or edge["sharpe"] < MIN_EDGE_SHARPE:
+        return "HOLD", "hold", (
+            f"The model leans up, but its past trades here did not pay enough for their risk "
+            f"({edge['win_rate']*100:.0f}% made money, Sharpe {edge['sharpe']:.2f})"
+        )
+
+    if trend_label in ("STRONG DOWNTREND", "VOLATILE / CRASHING"):
+        return "HOLD", "hold", "The model leans up, but the price is falling hard"
+
+    rationale = f"The model leans up ({conf*100:.0f}% confidence)"
     if analyst is not None and analyst.get("num_analysts", 0) >= 5:
         an_dir = analyst.get("direction", "flat")
-        if ml_dir == "long" and an_dir == "down":
-            return "HOLD", "hold", "Model bullish but analysts see downside — no consensus"
-        if ml_dir == "short" and an_dir == "up":
-            return "HOLD", "hold", "Model bearish but analysts see upside — no consensus"
+        if an_dir == "down":
+            return "HOLD", "hold", "The model leans up, but analysts see downside"
+        if an_dir == "up":
+            rationale += f" · {analyst['num_analysts']} analysts also see upside"
+    return "BUY", "buy", rationale
 
-    track = f"verified {edge['win_rate']*100:.0f}% historical win rate on {symbol} ({edge['trades']} trades)"
-    if ml_dir == "long":
-        rationale = f"Model {conf*100:.0f}% confident of upside · {track}"
-        if analyst and analyst.get("num_analysts", 0) >= 5 and analyst.get("direction") == "up":
-            rationale += f" · {analyst['num_analysts']} analysts agree"
-        return "BUY", "buy", rationale
-    rationale = f"Model {conf*100:.0f}% confident of downside · {track}"
-    if analyst and analyst.get("num_analysts", 0) >= 5 and analyst.get("direction") == "down":
-        rationale += f" · {analyst['num_analysts']} analysts agree"
-    return "SELL", "sell", rationale
+
+def compare_with_any_day(edge: dict, sym: str, unit: str) -> str:
+    """How often the stock rises anyway, next to how often it rose after an up call."""
+    text = (
+        f"On any day since {edge['since']:%B %Y}, {sym} was higher {forecast.EDGE_HORIZON_DAYS} {unit} later "
+        f"{edge['any_day']*100:.0f}% of the time. "
+    )
+    if edge["after_up"] is None:
+        return text + "The model has not leaned up here in that time."
+    return text + f"After the model leaned up: {edge['after_up']*100:.0f}%."
 
 
 # ─── Probability cone: a fan of simulated price paths (forecast.py) ───
@@ -681,18 +705,19 @@ def cone_table(cone: pd.DataFrame, spot: float, cur: str, unit: str) -> str:
     )
 
 
-def render_cone(df: pd.DataFrame, signal: str, confidence: float, cur: str, unit: str) -> None:
-    """Draw the fan. It leans only when there is a BUY or SELL to lean on."""
+def render_cone(df: pd.DataFrame, signal: str, confidence: float, cur: str, unit: str, any_day: float | None) -> None:
+    """Draw the fan. It leans only when there is a BUY to lean on. `any_day` is
+    how often the stock rises over the same stretch without one."""
     spot = float(df["close"].iloc[-1])
     daily_vol = forecast.daily_volatility(df["close"])
     if not (daily_vol > 0):                                    # also catches NaN
         st.caption("Not enough recent price history to simulate a range.")
         return
 
-    direction = {"BUY": "long", "SELL": "short"}.get(signal, "flat")
+    direction = "long" if signal == "BUY" else "flat"
     if direction == "flat":
         win = 0.5
-        lean = "No lean either way, because there is no BUY or SELL signal: this is only how far the price typically moves."
+        lean = "No lean either way, because there is no BUY signal: this is only how far the price typically moves."
     else:
         win = signal_log.get_calibrated_win(confidence)
         scored = signal_log.journal_stats()["scored"]
@@ -701,9 +726,10 @@ def render_cone(df: pd.DataFrame, signal: str, confidence: float, cur: str, unit
             else "in back-tests; no live results have been recorded here yet"
         )
         lean = (
-            f"For the first {forecast.EDGE_HORIZON_DAYS} {unit} the paths lean "
-            f"{'up' if direction == 'long' else 'down'}, because signals this confident "
-            f"were right about {win * 100:.0f}% of the time ({source}). After that there is no lean."
+            f"For the first {forecast.EDGE_HORIZON_DAYS} {unit} the paths lean up, because calls this confident "
+            f"were right about {win * 100:.0f}% of the time ({source}). "
+            + (f"The stock rose {any_day * 100:.0f}% of the time anyway. " if any_day is not None else "")
+            + "After that there is no lean."
         )
     cone = simulate_cone(spot, daily_vol, win, direction)
 
@@ -735,7 +761,7 @@ with st.spinner("Running ML ensemble..."):
     macro_df = load_macro(symbol)
     ml_sig = get_ml_signal(df, macro_df)
 
-with st.spinner(f"Verifying the model's track record on {symbol} (walk-forward backtest)..."):
+with st.spinner(f"Checking how the model has done on {symbol} (walk-forward backtest)..."):
     edge = check_edge(df, macro_df)
 
 # ─── Compute ───
@@ -795,7 +821,9 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# ─── 2. Buy / Sell / Hold with exit plan ───
+# ─── 2. Buy / Hold with exit plan ───
+cone_unit = "days" if trades_at_weekends(df.index) else "trading days"
+versus = compare_with_any_day(edge, symbol, cone_unit) if edge is not None and edge["any_day"] is not None else ""
 atr = float(df["atr_14"].iloc[-1]) if "atr_14" in df.columns else current_price * 0.02
 if signal == "BUY":
     stop_price = current_price - 2.5 * atr
@@ -804,15 +832,8 @@ if signal == "BUY":
         f"Stop loss: {cur}{stop_price:,.2f} (−{2.5*atr/current_price*100:.1f}%) · "
         f"Take profit: {cur}{tp_price:,.2f} · Exit after 30 trading days regardless"
     )
-elif signal == "SELL":
-    stop_price = current_price + 2.5 * atr
-    tp_price = current_price - 2.5 * atr
-    exit_plan = (
-        f"Stop loss: {cur}{stop_price:,.2f} (+{2.5*atr/current_price*100:.1f}%) · "
-        f"Take profit: {cur}{tp_price:,.2f} · Exit after 30 trading days regardless"
-    )
 else:
-    exit_plan = "Stay out. Cash is a position — a skipped bad trade is money kept."
+    exit_plan = "No trade suggested. If you already own it, this is not a signal to sell."
 
 st.markdown(
     f"""
@@ -820,6 +841,7 @@ st.markdown(
       <div class="stat-lbl">Recommendation</div>
       <div class="big-signal">{signal}</div>
       <div class="big-caption">{rationale}</div>
+      <div class="big-caption">{versus if signal == "BUY" else ""}</div>
       <div class="big-caption" style="margin-top:12px; font-weight:600;">{exit_plan}</div>
     </div>
     """,
@@ -827,19 +849,16 @@ st.markdown(
 )
 
 if edge is not None:
-    edge_ok = edge["win_rate"] >= MIN_EDGE_WINRATE and edge["sharpe"] >= MIN_EDGE_SHARPE and edge["trades"] >= MIN_EDGE_TRADES
-    verdict = "✓ verified edge" if edge_ok else "✗ no proven edge — signals blocked"
     st.caption(
-        f"Model track record on {symbol} (walk-forward, ~2y out-of-sample): "
-        f"{edge['win_rate']*100:.0f}% win rate · Sharpe {edge['sharpe']:.2f} · "
-        f"{edge['trades']} trades · {edge['total_return']*100:+.1f}% return · {verdict}"
+        (f"{versus} " if signal != "BUY" else "")     # a BUY has it on the card
+        + f"Since {edge['since']:%B %Y}, owning {symbol} only while the model leaned up returned "
+        f"{edge['up_return']*100:+.1f}% after costs. Simply holding it returned {edge['hold_return']*100:+.1f}%."
     )
 
 # ─── Probability cone ───
-cone_unit = "days" if trades_at_weekends(df.index) else "trading days"
-cone_args = (df, signal, float(ml_sig.get("confidence", 0.0)), cur, cone_unit)
+cone_args = (df, signal, float(ml_sig.get("confidence", 0.0)), cur, cone_unit, (edge or {}).get("any_day"))
 try:
-    if signal in ("BUY", "SELL"):
+    if signal == "BUY":
         st.markdown(f"**Where the price could go: next {CONE_SESSIONS} {cone_unit}**")
         render_cone(*cone_args)
     else:
@@ -915,8 +934,10 @@ else:
     )
 
 st.caption(
-    "BUY/SELL only fires when ALL gates pass: model confidence ≥25%, verified historical "
-    "edge on this exact symbol (≥55% win rate, positive Sharpe), trend alignment, and "
-    "analyst-consensus agreement. Risk max 1–2% of your account per trade and always place "
-    "the stop-loss order. Not financial advice. Past performance does not guarantee future results."
+    "BUY appears only when the model is at least 25% confident, its past trades on this symbol went well enough, "
+    "the price is not falling hard and analysts do not see downside. Treat it as a filter, not an advantage: "
+    "replayed on 24 US and Hong Kong stocks over 2019–2026, BUY was right 60% of the time after 10 trading days, "
+    "against 59% for the same stocks on any day. There is no SELL, because in that replay SELL calls lost money. "
+    "Risk max 1–2% of your account per trade and always place the stop-loss order. Not financial advice. "
+    "Past performance does not guarantee future results."
 )
