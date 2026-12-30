@@ -39,15 +39,18 @@ def atr(df: pd.DataFrame, length: int = 14) -> pd.Series:
     return tr.ewm(alpha=1 / length, adjust=False, min_periods=length).mean()
 
 
-def vwap(df: pd.DataFrame, reset_daily: bool = False) -> pd.Series:
-    """Volume-weighted average price. Cumulative across the whole frame
-    unless reset_daily=True (then per-trading-day for intraday data)."""
+def vwap(df: pd.DataFrame, length: int = 250, reset_daily: bool = False) -> pd.Series:
+    """Volume-weighted average price over the trailing `length` bars, or since
+    the day's first bar with reset_daily=True (for intraday data).
+
+    Not over the whole frame: the average on a given day would then depend on
+    where the download happened to start."""
     typical = (df["high"] + df["low"] + df["close"]) / 3.0
     pv = typical * df["volume"]
     if reset_daily:
         groups = df.index.normalize()
         return pv.groupby(groups).cumsum() / df["volume"].groupby(groups).cumsum()
-    return pv.cumsum() / df["volume"].cumsum()
+    return pv.rolling(length).sum() / df["volume"].rolling(length).sum()
 
 
 def bbands(close: pd.Series, length: int = 20, std: float = 2.0) -> pd.DataFrame:
@@ -117,10 +120,15 @@ def rolling_drawdown(close: pd.Series, length: int = 20) -> pd.Series:
     return (close - rolling_max) / rolling_max
 
 
-def obv(df: pd.DataFrame) -> pd.Series:
-    """On-Balance Volume: cumulative volume signed by daily price direction."""
-    direction = np.sign(df["close"].diff()).fillna(0)
-    return (direction * df["volume"]).cumsum()
+def obv(df: pd.DataFrame, length: int = 20) -> pd.Series:
+    """On-Balance Volume over the trailing `length` bars: volume on rising days
+    minus volume on falling ones, as a share of all volume. -1 = every share
+    changed hands on falling days, +1 = on rising ones.
+
+    The textbook version is a running total from the first bar, so its level
+    says where the download started, not what the stock did."""
+    direction = np.sign(df["close"].diff())
+    return (direction * df["volume"]).rolling(length).sum() / df["volume"].rolling(length).sum()
 
 
 def vol_ratio(df: pd.DataFrame, length: int = 20) -> pd.Series:

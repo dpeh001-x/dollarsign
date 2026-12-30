@@ -370,7 +370,7 @@ MIN_CONFIDENCE = 0.25
 
 # BUY only fires if the walk-forward backtest on THIS symbol cleared these bars.
 # They keep out symbols the model has done badly on. Clearing them is not proof
-# of an edge, so the page does not say so: replayed over 24 US and Hong Kong
+# of an edge, so the page does not say so: replayed over 23 US and Hong Kong
 # stocks, 2019-2026, stocks did no better while their record cleared the bars
 # than while it did not.
 MIN_EDGE_WINRATE = 0.55
@@ -553,9 +553,9 @@ def gated_signal(
     """BUY when the model leans up and every gate passes: confidence, its past
     trades here, trend, analyst consensus. Otherwise HOLD.
 
-    A lean down is a HOLD too. Replayed over 24 US and Hong Kong stocks,
-    2019-2026, SELL calls that passed every gate were right 49% of the time
-    after 10 sessions and 46% after 30, and lost money on average.
+    A lean down is a HOLD too. Replayed over 23 US and Hong Kong stocks,
+    2019-2026, SELL calls that passed every gate were right 50% of the time
+    after 10 sessions and 44% after 30, and lost money on average.
     """
     ml_dir = ml_sig.get("signal", "flat")
     conf = ml_sig.get("confidence", 0.0)
@@ -1013,8 +1013,8 @@ else:
 st.caption(
     "BUY appears only when the model is at least 25% confident, its past trades on this symbol went well enough, "
     "the price is not falling hard and analysts do not see downside. Treat it as a filter, not an advantage: "
-    "replayed on 24 US and Hong Kong stocks over 2019–2026, BUY was right 60% of the time after 10 trading days, "
-    "against 59% for the same stocks on any day. There is no SELL, because in that replay SELL calls lost money. "
+    "replayed on 23 US and Hong Kong stocks over 2019–2026, BUY was right 58% of the time after 10 trading days, "
+    "the same as those stocks on any day. There is no SELL, because in that replay SELL calls lost money. "
     "Risk max 1–2% of your account per trade and always place the stop-loss order. Not financial advice. "
     "Past performance does not guarantee future results."
 )
