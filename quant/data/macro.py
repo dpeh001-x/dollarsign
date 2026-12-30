@@ -52,7 +52,7 @@ def get_vix(start: str, end: str, use_cache: bool = True) -> pd.DataFrame:
             logger.info("Cache hit: %s", cache_file.name)
             return cached
 
-    raw = _download_vix(start, end, fill_latest=up_to_date, quiet=cached is not None)
+    raw = _download_vix(start, end, quiet=cached is not None)
     if raw.empty:
         if cached is not None:
             sessions.mark_fetched(cache_file)      # keep what there is, ask again later
@@ -73,10 +73,10 @@ def get_vix(start: str, end: str, use_cache: bool = True) -> pd.DataFrame:
     return out
 
 
-def _download_vix(start: str, end: str, fill_latest: bool = False, quiet: bool = False) -> pd.DataFrame:
+def _download_vix(start: str, end: str, quiet: bool = False) -> pd.DataFrame:
     """Yahoo's daily ^VIX, dated in UTC. With quiet=True a failed download is an empty frame."""
     try:
-        return sources.yahoo_daily("^VIX", start, end, fill_latest=fill_latest)
+        return sources.yahoo_daily("^VIX", start, end)
     except Exception as e:
         if not quiet:
             raise

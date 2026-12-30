@@ -15,7 +15,7 @@ Shows three things:
   3. Target price (Wall Street analyst consensus with gauge)
 
 Under the recommendation: a probability cone (forecast.py), a fan of simulated
-price paths for the next 30 sessions.
+price paths for the next 30 sessions, wider from the day earnings are due.
 
 Plus a "Find low-risk stocks" panel (lowrisk.py): ranks the S&P 500 or the
 Hang Seng by how steady each stock has been, and separates the safe names
@@ -44,6 +44,7 @@ from data import sources
 from data import sessions
 from data import macro as macro_src
 from data import analyst as analyst_src
+from data import earnings as earnings_src
 import indicators
 import regime
 import ml
@@ -396,10 +397,12 @@ def data_window(sym: str) -> tuple[str, str]:
 #  - Prices and VIX are not held in Streamlit's cache at all. The data layer
 #    keeps one file per symbol per session, so a rerun is a file read and the
 #    first rerun after a session finishes downloads the new close.
-#  - The analyst view has no file behind it, so it is re-asked this often.
+#  - The analyst view and the earnings dates have no file behind them, so they
+#    are re-asked this often. Earnings dates change a few times a quarter.
 #  - Model results are keyed on the price data itself and recompute exactly
 #    when the data changes; the limits below only evict results nobody needs.
 ANALYST_TTL_SECONDS = 15 * 60
+EARNINGS_TTL_SECONDS = 12 * 60 * 60
 MODEL_CACHE_TTL_SECONDS = 24 * 60 * 60
 CACHE_MAX_ENTRIES = 200
 
@@ -447,6 +450,26 @@ def load_analyst(sym: str) -> dict | None:
     """Analyst view, or None when the lookup failed (it is retried on the next load)."""
     try:
         return _fetch_analyst(sym)
+    except Exception:
+        return None
+
+
+@st.cache_data(show_spinner=False, ttl=EARNINGS_TTL_SECONDS, max_entries=CACHE_MAX_ENTRIES)
+def _fetch_earnings_times(sym: str) -> pd.DatetimeIndex:
+    """Raises when the lookup failed, so that it is not remembered."""
+    times = earnings_src.get_earnings_times(sym)
+    if times is None:
+        raise RuntimeError(f"earnings dates lookup failed for {sym}")
+    return times
+
+
+def load_earnings_times(sym: str) -> pd.DatetimeIndex | None:
+    """Past and coming earnings announcements: empty for what reports none,
+    None when the lookup failed (it is retried on the next load)."""
+    if not earnings_src.reports_earnings(sym):
+        return pd.DatetimeIndex([], tz="UTC")
+    try:
+        return _fetch_earnings_times(sym)
     except Exception:
         return None
 
@@ -596,8 +619,10 @@ CONE_INNER_OPACITY = 0.25
 
 
 @st.cache_data(show_spinner=False, ttl=MODEL_CACHE_TTL_SECONDS, max_entries=CACHE_MAX_ENTRIES)
-def simulate_cone(spot: float, daily_vol: float, win_prob: float, direction: str) -> pd.DataFrame:
-    return forecast.simulate_cone(spot, daily_vol, win_prob, direction, days=CONE_SESSIONS)
+def simulate_cone(
+    spot: float, daily_vol: float, win_prob: float, direction: str, day_vols: dict[int, float],
+) -> pd.DataFrame:
+    return forecast.simulate_cone(spot, daily_vol, win_prob, direction, days=CONE_SESSIONS, day_vols=day_vols)
 
 
 def trades_at_weekends(index: pd.DatetimeIndex) -> bool:
@@ -614,8 +639,9 @@ def session_dates(index: pd.DatetimeIndex, n: int) -> pd.DatetimeIndex:
     return pd.date_range(last, periods=n + 1, freq="D" if trades_at_weekends(index) else "B")
 
 
-def cone_chart(closes: pd.Series, cone: pd.DataFrame, cur: str) -> alt.LayerChart:
-    """Recent closes, then the simulated fan: 90% band, 50% band, median path."""
+def cone_chart(closes: pd.Series, cone: pd.DataFrame, cur: str, earnings_at: list[int]) -> alt.LayerChart:
+    """Recent closes, then the simulated fan: 90% band, 50% band, median path.
+    A labelled line marks each session in `earnings_at` (sessions ahead)."""
     money = lambda v: f"{cur}{v:,.2f}"
     actual = pd.DataFrame({
         "date": closes.index.tz_localize(None).normalize(),
@@ -666,7 +692,18 @@ def cone_chart(closes: pd.Series, cone: pd.DataFrame, cur: str) -> alt.LayerChar
     ).add_params(nearest)
     crosshair = alt.Chart(tips).mark_rule(color=ACTUAL_COLOR, strokeWidth=1).encode(x=x).transform_filter(nearest)
 
-    return (outer + inner + median + history + crosshair + catcher).properties(height=240)
+    layers = outer + inner + median + history
+    for n in earnings_at:
+        # The label sits on the side with more room: the fan's last third is
+        # where its edge reaches the top of the plot.
+        left = n > CONE_SESSIONS / 2
+        mark = alt.Chart(sim.iloc[[n]])
+        layers += mark.mark_rule(color=ACTUAL_COLOR, strokeWidth=1, strokeDash=[2, 3]).encode(x=x)
+        layers += mark.mark_text(
+            text="Earnings", color=ACTUAL_COLOR, fontSize=12, baseline="top",
+            align="right" if left else "left", dx=-5 if left else 5,
+        ).encode(x=x, y=alt.value(2))
+    return (layers + crosshair + catcher).properties(height=240)
 
 
 CONE_KEY_HTML = f"""
@@ -705,14 +742,53 @@ def cone_table(cone: pd.DataFrame, spot: float, cur: str, unit: str) -> str:
     )
 
 
-def render_cone(df: pd.DataFrame, signal: str, confidence: float, cur: str, unit: str, any_day: float | None) -> None:
+def earnings_note(coming: dict[int, date], known: int, size: float, seen: int) -> str:
+    """What the range assumes about earnings, in a sentence. `known` is how many
+    announcements Yahoo lists, past or coming; `size` and `seen` are
+    forecast.earnings_day_volatility's."""
+    if not known:
+        return ""
+    if not coming:
+        return f"No earnings date is listed for the next {CONE_SESSIONS} trading days. "
+    days = " and ".join(f"{d:%a} {d.day} {d:%b %Y}" for d in coming.values())
+    basis = (
+        f"as this stock did on its last {seen} earnings days" if seen
+        else "a guess from other stocks, because too few of its past earnings days are known"
+    )
+    return (
+        f"Earnings are expected around {days}. The range widens there, allowing for a move of about "
+        f"{size * 100:.1f}% on the day ({basis}). "
+    )
+
+
+def render_cone(
+    df: pd.DataFrame, sym: str, signal: str, confidence: float, cur: str, unit: str, any_day: float | None,
+) -> None:
     """Draw the fan. It leans only when there is a BUY to lean on. `any_day` is
     how often the stock rises over the same stretch without one."""
-    spot = float(df["close"].iloc[-1])
-    daily_vol = forecast.daily_volatility(df["close"])
+    closes = df["close"]
+    spot = float(closes.iloc[-1])
+    times = load_earnings_times(sym)
+    if times is None:
+        past, coming = None, {}
+    else:
+        past = earnings_src.past_sessions(sym, times, df.index)
+        ahead = session_dates(df.index, CONE_SESSIONS)[1:].tz_localize("UTC")
+        coming = earnings_src.coming_sessions(sym, times, df.index[-1], ahead)
+    daily_vol = forecast.daily_volatility(closes, past)
     if not (daily_vol > 0):                                    # also catches NaN
         st.caption("Not enough recent price history to simulate a range.")
         return
+    if times is None:
+        on_earnings = (
+            "Earnings dates could not be loaded just now, so the range does not allow for them: "
+            "if earnings fall in this stretch, the price can move further than shown. "
+        )
+        day_vols = {}
+    else:
+        size, seen = forecast.earnings_day_volatility(closes, past, daily_vol)
+        on_earnings = earnings_note(coming, len(times), size, seen)
+        day_vols = {n: size for n in coming}
 
     direction = "long" if signal == "BUY" else "flat"
     if direction == "flat":
@@ -731,14 +807,15 @@ def render_cone(df: pd.DataFrame, signal: str, confidence: float, cur: str, unit
             + (f"The stock rose {any_day * 100:.0f}% of the time anyway. " if any_day is not None else "")
             + "After that there is no lean."
         )
-    cone = simulate_cone(spot, daily_vol, win, direction)
+    cone = simulate_cone(spot, daily_vol, win, direction, day_vols)
 
     st.markdown(CONE_KEY_HTML, unsafe_allow_html=True)
-    st.altair_chart(cone_chart(df["close"].tail(60), cone, cur), width="stretch")
+    st.altair_chart(cone_chart(closes.tail(60), cone, cur, list(coming)), width="stretch")
     st.markdown(cone_table(cone, spot, cur, unit), unsafe_allow_html=True)
     st.caption(
         f"10,000 simulated price paths from the last close, sized to its swings over the past month, quarter and year "
-        f"(about {daily_vol * 100:.1f}% a day). {lean} A range of possibilities, not a prediction."
+        f"(about {daily_vol * 100:.1f}% a day{', leaving out earnings days' if past is not None and len(past) else ''}). "
+        f"{on_earnings}{lean} A range of possibilities, not a prediction."
     )
 
 
@@ -856,7 +933,7 @@ if edge is not None:
     )
 
 # ─── Probability cone ───
-cone_args = (df, signal, float(ml_sig.get("confidence", 0.0)), cur, cone_unit, (edge or {}).get("any_day"))
+cone_args = (df, symbol, signal, float(ml_sig.get("confidence", 0.0)), cur, cone_unit, (edge or {}).get("any_day"))
 try:
     if signal == "BUY":
         st.markdown(f"**Where the price could go: next {CONE_SESSIONS} {cone_unit}**")
