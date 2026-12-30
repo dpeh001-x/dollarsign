@@ -55,10 +55,13 @@ def make_features(
 ) -> pd.DataFrame:
     """Build a feature + target frame from indicator-attached OHLCV.
 
-    All features at row t use only data <= t (no look-ahead). The target at
-    row t is the sign of close[t+horizon] / close[t] - 1; rows where this
-    isn't yet known are kept (target = NaN) so the latest bar can still be
-    scored — caller drops NaN target before training.
+    All features at row t use only data <= t (no look-ahead), and come out the
+    same whichever day the history starts (test_inputs.py). The regime is the
+    exception to both: it is fitted on the whole history.
+
+    The target at row t is the sign of close[t+horizon] / close[t] - 1; rows
+    where this isn't yet known are kept (target = NaN) so the latest bar can
+    still be scored — caller drops NaN target before training.
 
     macro_df: optional daily DataFrame with vix_level / vix_change columns
     (from data.macro.get_vix). Joined by date and forward-filled.
@@ -94,10 +97,7 @@ def make_features(
 
     # Volume features (from indicators.attach_all)
     out["vol_ratio_20"] = df.get("vol_ratio_20", pd.Series(np.nan, index=df.index))
-    # OBV normalized by its 20-day rolling std to make it stationary
-    obv_raw = df.get("obv", pd.Series(np.nan, index=df.index))
-    obv_std = obv_raw.rolling(20).std().replace(0, np.nan)
-    out["obv_norm"] = obv_raw / obv_std
+    out["obv_norm"] = df.get("obv", pd.Series(np.nan, index=df.index))
     out["hi52_dist"] = df.get("hi52_dist", pd.Series(np.nan, index=df.index))
 
     # Macro overlay — left-join VIX features by date, forward-fill gaps.
