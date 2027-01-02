@@ -59,7 +59,7 @@ async def fetch_markets(limit: int = 100) -> list[dict[str, Any]]:
         try:
             prices_raw = m.get("outcomePrices") or "[]"
             prices = json.loads(prices_raw) if isinstance(prices_raw, str) else prices_raw
-            yes_price = float(prices[0]) if prices else 0.5
+            yes_price = float(prices[0]) if prices else None
 
             end_iso = m.get("endDate")
             days_to_resolution: int | None = None
@@ -71,19 +71,20 @@ async def fetch_markets(limit: int = 100) -> list[dict[str, Any]]:
                     pass
 
             spread_raw = m.get("spread")
-            spread = float(spread_raw) * 100 if spread_raw is not None else 0.0
+            spread = round(float(spread_raw) * 100, 2) if spread_raw is not None else None
 
             one_day_change = m.get("oneDayPriceChange")
-            price_move_24h = float(one_day_change) * 100 if one_day_change is not None else 0.0
+            price_move_24h = round(float(one_day_change) * 100, 2) if one_day_change is not None else None
 
             out.append({
                 "id": str(m.get("id") or m.get("conditionId") or ""),
                 "question": m.get("question") or "",
                 "category": _normalize_category(m.get("category")),
                 "source": "Polymarket",
-                "marketPrice": round(yes_price * 100, 2),
-                "spread": round(spread, 2),
-                "priceMove24h": round(price_move_24h, 2),
+                "marketPrice": None if yes_price is None else round(yes_price * 100, 2),
+                "spread": spread,
+                "priceMove24h": price_move_24h,
+                "volumeUnit": "dollars",
                 "volume": float(m.get("volume24hr") or 0),
                 "totalVolume": float(m.get("volumeNum") or 0),
                 "liquidity": float(m.get("liquidity") or 0),
