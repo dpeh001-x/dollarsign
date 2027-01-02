@@ -130,6 +130,10 @@ def _to_float(v: Any, default: float = 0.0) -> float:
         return default
 
 
+def _rounded(v: float | None) -> float | None:
+    return None if v is None else round(v, 2)
+
+
 def _normalize_market(m: dict[str, Any], category: str | None = None) -> dict[str, Any]:
     # Kalshi exposes prices as strings in dollars (e.g., "0.5500" = 55¢).
     # Convert to cents for consistency with Polymarket.
@@ -143,12 +147,11 @@ def _normalize_market(m: dict[str, Any], category: str | None = None) -> dict[st
         spread = abs(yes_ask_d - yes_bid_d) * 100
     elif last_d:
         mid_price = last_d * 100
-        spread = 0.0
+        spread = None
     else:
-        mid_price = 50.0
-        spread = 0.0
+        mid_price = spread = None                           # nobody has quoted or traded: there is no price
 
-    price_move_24h = (last_d - prev_d) * 100 if (last_d and prev_d) else 0.0
+    price_move_24h = (last_d - prev_d) * 100 if (last_d and prev_d) else None
 
     close_time = m.get("close_time")
     days_to_resolution: int | None = None
@@ -166,9 +169,10 @@ def _normalize_market(m: dict[str, Any], category: str | None = None) -> dict[st
         "subtitle": m.get("subtitle"),
         "category": category or m.get("category") or _category_from_ticker(ticker),
         "source": "Kalshi",
-        "marketPrice": round(mid_price, 2),
-        "spread": round(spread, 2),
-        "priceMove24h": round(price_move_24h, 2),
+        "marketPrice": _rounded(mid_price),
+        "spread": _rounded(spread),
+        "priceMove24h": _rounded(price_move_24h),
+        "volumeUnit": "contracts",
         "volume": _to_float(m.get("volume_24h_fp")),
         "totalVolume": _to_float(m.get("volume_fp")),
         "liquidity": _to_float(m.get("liquidity_dollars")),

@@ -123,6 +123,12 @@ async def get_cost(
     return {"status": market["status"], "middle": costs.middle(book, side), "trade": trade}
 
 
+@app.get("/api/forecasts")
+def get_forecasts() -> dict[str, Any]:
+    """Logged estimates, the latest per forecaster and market, newest first."""
+    return {"forecasts": forecasts.latest()}
+
+
 @app.get("/api/forecasts/scores")
 def get_scores() -> dict[str, Any]:
     """Each forecaster's Brier score, next to the market's, and calibration."""

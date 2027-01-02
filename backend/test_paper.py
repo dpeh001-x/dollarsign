@@ -101,6 +101,7 @@ def test_settled_trades_free_their_room(site):
     asyncio.run(forecasts.resolve())
     s = paper.status()
     assert (s["atRisk"], s["settledTrades"], s["profit"]) == (0, 1, 100)
+    assert [t["profit"] for t in s["settled"]] == [100] and s["open"] == []
 
 
 def test_old_or_contradictory_prices_are_refused(site):

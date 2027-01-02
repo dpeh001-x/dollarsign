@@ -59,11 +59,14 @@ def _connect() -> sqlite3.Connection:
     DB.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(DB)
     db.row_factory = sqlite3.Row
-    db.execute(SCHEMA)
-    have = {row["name"] for row in db.execute("PRAGMA table_info(forecasts)")}
-    for name, kind in {**PAPER_COLUMNS, "settled_at": "TEXT"}.items():
-        if name not in have:
-            db.execute(f"ALTER TABLE forecasts ADD COLUMN {name} {kind}")
+    wanted = {**PAPER_COLUMNS, "settled_at": "TEXT"}
+    have = lambda: {row["name"] for row in db.execute("PRAGMA table_info(forecasts)")}
+    if not wanted.keys() <= have():
+        with db:
+            db.execute("BEGIN IMMEDIATE")                   # the page asks for several things at once: one sets up, the rest wait
+            db.execute(SCHEMA)
+            for name in wanted.keys() - have():
+                db.execute(f"ALTER TABLE forecasts ADD COLUMN {name} {wanted[name]}")
     return db
 
 
@@ -124,6 +127,15 @@ async def resolve() -> tuple[int, list[str]]:
                            (value, datetime.now(timezone.utc).isoformat(), row["source"], row["market"]))
             settled += 1
     return settled, failed
+
+
+def latest() -> list[dict[str, Any]]:
+    """Each forecaster's latest estimate per market, newest first."""
+    columns = "made_at, forecaster, source, market, question, probability, crowd, settled_value"
+    with closing(_connect()) as db:
+        rows = db.execute(f"SELECT {columns} FROM forecasts WHERE id IN "
+                          "(SELECT MAX(id) FROM forecasts GROUP BY forecaster, source, market) ORDER BY id DESC").fetchall()
+    return [dict(r) for r in rows]
 
 
 def scores() -> dict[str, Any]:

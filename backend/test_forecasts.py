@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import httpx
@@ -148,6 +150,7 @@ def test_only_the_latest_estimate_counts_and_forecasters_are_kept_apart(monkeypa
     for p, who in ((0.1, "me"), (0.2, "bot"), (0.9, "me")):
         forecasts.log("kalshi", market(), p, who)
     settle(monkeypatch, M1=1.0)
+    assert [(r["forecaster"], r["probability"]) for r in forecasts.latest()] == [("me", 0.9), ("bot", 0.2)]
     s = forecasts.scores()
     assert s["me"]["brier"] == 0.01 and s["me"]["markets"] == 1 and s["bot"]["brier"] == 0.64
 
@@ -162,6 +165,17 @@ def test_no_comparison_without_a_usable_price(monkeypatch):
 def test_near_certain_markets_still_have_a_price():
     assert forecasts.crowd_price(market(bid=None, ask=0.02)) == 0.01 and forecasts.crowd_price(market(bid=0.98, ask=None)) == 0.99
     assert forecasts.crowd_price(market(bid=None, ask=0.5)) is None and forecasts.crowd_price(market(bid=None, ask=None)) is None
+
+
+def test_listed_markets_without_a_price_have_none(monkeypatch):
+    """Not 50 cents, which would look like a real price."""
+    k = kalshi._normalize_market({"ticker": "X", "title": "Q"})
+    assert (k["marketPrice"], k["spread"], k["priceMove24h"]) == (None, None, None)
+    assert kalshi._normalize_market({**KALSHI, "yes_ask_dollars": "0"})["marketPrice"] == 41.0        # the last trade
+    serve(monkeypatch, lambda path, params: (200, [{"id": 1, "question": "Q"}, {**POLY, "spread": 0.02}]))
+    empty, priced = asyncio.run(polymarket.fetch_markets())
+    assert (empty["marketPrice"], empty["spread"], empty["priceMove24h"]) == (None, None, None)
+    assert (priced["marketPrice"], priced["spread"]) == (40.0, 2.0)
 
 
 def test_waits_and_retries_when_told_to_slow_down(monkeypatch):
@@ -259,6 +273,17 @@ def test_a_journal_from_before_paper_trades_still_works(monkeypatch):
     assert s["markets"] == 1 and s["waiting"] == 1 and s["paper"] is None
 
 
+def test_several_first_requests_at_once():
+    def first(_):
+        start.wait()
+        return forecasts.latest()
+    for _ in range(20):
+        start = threading.Barrier(8)
+        with ThreadPoolExecutor(8) as pool:
+            assert list(pool.map(first, range(8))) == [[]] * 8
+        forecasts.DB.unlink()
+
+
 def test_api(monkeypatch):
     monkeypatch.setattr(retry, "WAITS", ())
     from fastapi.testclient import TestClient
@@ -269,4 +294,4 @@ def test_api(monkeypatch):
     assert client.get("/api/markets/kalshi/broken/history").status_code == 502
     assert client.get("/api/markets/other/X").status_code == 422
     assert client.get("/api/markets/kalshi/a%20b").status_code == 422
-    assert client.get("/api/forecasts/scores").json() == {}
+    assert client.get("/api/forecasts/scores").json() == {} and client.get("/api/forecasts").json() == {"forecasts": []}

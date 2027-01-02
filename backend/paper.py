@@ -280,6 +280,7 @@ def status() -> dict[str, Any]:
         "settledTrades": len(filled) - len(still_open),
         "profit": round(sum(profit(r) for r in filled if r["settled_value"] is not None), 2),
         "open": [show(r) for r in still_open],
+        "settled": [{**show(r), "profit": round(profit(r), 2)} for r in reversed(filled) if r["settled_value"] is not None],
         "proposed": [show(r) for r in rows if r["status"] == "proposed"
                      and _now() - datetime.fromisoformat(r["proposed_at"]) <= PROPOSAL_LIFE],
     }
