@@ -6,9 +6,12 @@ from typing import Any
 
 import httpx
 
+from adapters.retry import get
+
 logger = logging.getLogger(__name__)
 
 GAMMA_API = "https://gamma-api.polymarket.com"
+DATA_API = "https://data-api.polymarket.com/v2"
 
 
 def _normalize_category(raw: str | None) -> str:
@@ -92,3 +95,86 @@ async def fetch_markets(limit: int = 100) -> list[dict[str, Any]]:
             continue
 
     return out
+
+
+# ─── One market: rules, outcome, price history ───
+
+async def fetch_market(market_id: str) -> dict[str, Any] | None:
+    """One market with its rules, sources and outcome, or None if there is no such id."""
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        m = await _get_market(client, market_id)
+    return normalize_detail(m) if m else None
+
+
+async def _get_market(client: httpx.AsyncClient, market_id: str) -> dict[str, Any] | None:
+    resp = await get(client, f"{GAMMA_API}/markets/{market_id}")
+    if resp.status_code == 404:
+        return None
+    resp.raise_for_status()
+    return resp.json()
+
+
+def _list(v: Any) -> list[Any]:
+    """Gamma sends its lists as JSON text."""
+    return json.loads(v) if isinstance(v, str) and v else v or []
+
+
+def normalize_detail(m: dict[str, Any]) -> dict[str, Any]:
+    """Prices and the settled value are those of the first outcome, usually "Yes"."""
+    prices = [float(p) for p in _list(m.get("outcomePrices"))]
+    # Short-lived markets never get a "resolved" status; their prices go to exactly 0 and 1.
+    settled = bool(m.get("closed")) and bool(prices) and (
+        m.get("umaResolutionStatus") == "resolved" or set(prices) == {0.0, 1.0})
+    event = (m.get("events") or [{}])[0]
+    source = m.get("resolutionSource") or event.get("resolutionSource")
+
+    def price(key: str) -> float | None:
+        p = float(m.get(key) or 0)
+        return p if 0 < p < 1 else None
+
+    return {
+        "id": str(m["id"]),
+        "source": "Polymarket",
+        "event": str(event.get("id") or m["id"]),
+        "question": m.get("question") or "",
+        "outcome": (_list(m.get("outcomes")) or ["Yes"])[0],
+        "category": _normalize_category(m.get("category")),
+        "rules": m.get("description") or "",
+        "earlyClose": None,
+        "resolutionSources": [{"name": source, "url": source}] if source else [],
+        "termsUrl": None,
+        "status": "settled" if settled else "closed" if m.get("closed") or m.get("acceptingOrders") is False else "open",
+        "opensAt": m.get("startDate"),
+        "closesAt": m.get("endDate"),                       # when it is due to resolve; trading can go on after it
+        "bid": price("bestBid"),
+        "ask": price("bestAsk"),
+        "last": price("lastTradePrice"),
+        "settledAt": prices[0] if settled else None,
+        "fees": {"type": m.get("feeType"), **(m.get("feeSchedule") or {})} if m.get("feesEnabled") else {"type": None},
+    }
+
+
+async def fetch_history(market_id: str, hourly: bool = False) -> list[dict[str, Any]] | None:
+    """Prices twice a day since the market opened, or hourly for the last 30
+    days. Oldest first; None if there is no such id. Polymarket gives one price
+    per point, without bid, ask or volume."""
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        m = await _get_market(client, market_id)
+        if m is None:
+            return None
+        tokens = _list(m.get("clobTokenIds"))
+        if not tokens:
+            return []
+        params: dict[str, Any] = {"token_id": tokens[0], "interval": "1m" if hourly else "max",
+                                  "bucket_seconds": 3600 if hourly else 43200}
+        points: list[dict[str, Any]] = []
+        for _ in range(20):
+            resp = await get(client, f"{DATA_API}/prices-history", params=params)
+            resp.raise_for_status()
+            body = resp.json()
+            points += body["data"]
+            page = body.get("pagination") or {}
+            if not (page.get("has_more") and page.get("next_cursor")):
+                break
+            params["cursor"] = page["next_cursor"]
+    return [{"t": p["timestamp"], "price": float(p["price"]), "bid": None, "ask": None, "volume": None} for p in points]

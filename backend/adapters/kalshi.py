@@ -8,10 +8,13 @@ Trading and private user data require an API key + RSA-signed requests
 (out of scope here).
 """
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Any
 
 import httpx
+
+from adapters.retry import get
 
 logger = logging.getLogger(__name__)
 
@@ -174,3 +177,102 @@ def _normalize_market(m: dict[str, Any], category: str | None = None) -> dict[st
         "endDate": close_time,
         "ticker": ticker,
     }
+
+
+# ─── One market: rules, outcome, price history ───
+
+_STATUS = {"active": "open", "open": "open", "initialized": "unopened", "unopened": "unopened",
+           "determined": "closed", "disputed": "closed", "amended": "closed", "settled": "settled", "finalized": "settled"}
+
+
+async def fetch_market(market_id: str) -> dict[str, Any] | None:
+    """One market with its rules, sources and outcome, or None if there is no such ticker."""
+    async with httpx.AsyncClient(base_url=KALSHI_API, timeout=30.0) as client:
+        resp = await get(client, f"/markets/{market_id}")
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        m = resp.json()["market"]
+        resp = await get(client, f"/events/{m['event_ticker']}")
+        resp.raise_for_status()
+        event = resp.json()["event"]
+        resp = await get(client, f"/series/{event['series_ticker']}")
+        resp.raise_for_status()
+        series = resp.json()["series"]
+    return normalize_detail(m, event, series)
+
+
+def normalize_detail(m: dict[str, Any], event: dict[str, Any], series: dict[str, Any]) -> dict[str, Any]:
+    status = _STATUS.get(m.get("status") or "", "closed")
+    value = m.get("settlement_value_dollars")
+    sources = event.get("settlement_sources") or series.get("settlement_sources") or []
+    return {
+        "id": m["ticker"],
+        "source": "Kalshi",
+        "event": m["event_ticker"],
+        "question": m.get("title") or "",
+        "outcome": m.get("yes_sub_title") or "Yes",
+        "category": CATEGORY_MAP.get(event.get("category") or "", event.get("category") or "Other"),
+        "rules": "\n\n".join(x for x in (m.get("rules_primary"), m.get("rules_secondary")) if x),
+        "earlyClose": m.get("early_close_condition") or None,
+        "resolutionSources": [{"name": s.get("name"), "url": s.get("url")} for s in sources],
+        "termsUrl": series.get("contract_terms_url") or None,
+        "status": status,
+        "opensAt": m.get("open_time"),
+        "closesAt": m.get("close_time"),
+        "bid": _price(m.get("yes_bid_dollars")),
+        "ask": _price(m.get("yes_ask_dollars")),
+        "last": _price(m.get("last_price_dollars")),
+        "settledAt": float(value) if status == "settled" and value not in (None, "") else None,
+        "fees": {"type": series.get("fee_type"), "multiplier": series.get("fee_multiplier")},
+    }
+
+
+def _price(v: Any) -> float | None:
+    """A price in dollars, or None when nobody is quoting (Kalshi sends 0 or 1 for an empty side)."""
+    p = _to_float(v)
+    return p if 0 < p < 1 else None
+
+
+async def fetch_history(market_id: str, hourly: bool = False) -> list[dict[str, Any]] | None:
+    """Prices at the end of each day since the market opened, or of each hour of
+    the last 30 days. Oldest first; None if there is no such ticker."""
+    async with httpx.AsyncClient(base_url=KALSHI_API, timeout=30.0) as client:
+        resp = await get(client, f"/markets/{market_id}")
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        m = resp.json()["market"]
+        end = int(time.time())
+        opened = int(datetime.fromisoformat(m["open_time"].replace("Z", "+00:00")).timestamp())
+        params = {"start_ts": max(opened, end - 30 * 86400) if hourly else opened, "end_ts": end,
+                  "period_interval": 60 if hourly else 1440}
+        if params["start_ts"] >= end:
+            return []
+        resp = await get(client, f"/events/{m['event_ticker']}")
+        resp.raise_for_status()
+        series = resp.json()["event"]["series_ticker"]
+        resp = await get(client, f"/series/{series}/markets/{market_id}/candlesticks", params=params)
+        if resp.status_code == 404 or (resp.is_success and not resp.json().get("candlesticks")):
+            # Markets settled more than a month or so ago are kept in an archive.
+            resp = await get(client, f"/historical/markets/{market_id}/candlesticks", params=params)
+            if resp.status_code == 404:
+                return []
+        resp.raise_for_status()
+        return normalize_history(resp.json().get("candlesticks") or [])
+
+
+def normalize_history(candles: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def close(side: dict[str, Any] | None) -> Any:          # the archive leaves "_dollars" off its field names
+        return (side or {}).get("close_dollars", (side or {}).get("close"))
+
+    return [
+        {
+            "t": c["end_period_ts"],
+            "price": _price(close(c.get("price"))),          # None: nobody traded in this period
+            "bid": _price(close(c.get("yes_bid"))),
+            "ask": _price(close(c.get("yes_ask"))),
+            "volume": _to_float(c.get("volume_fp", c.get("volume"))),
+        }
+        for c in candles
+    ]

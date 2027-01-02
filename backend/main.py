@@ -10,7 +10,8 @@ import logging
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Query
+import httpx
+from fastapi import FastAPI, HTTPException, Path, Query
 from fastapi.middleware.cors import CORSMiddleware
 
 load_dotenv()
@@ -20,7 +21,10 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 
+import forecasts  # noqa: E402
 from adapters import kalshi, polymarket, reddit  # noqa: E402
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Oracle Prediction Platform Backend", version="0.1")
 
@@ -67,6 +71,43 @@ async def get_markets(
 
     counts["total"] = len(markets)
     return {"markets": markets, "counts": counts, "errors": errors}
+
+
+SourceName = Path(pattern="^(kalshi|polymarket)$")
+MarketId = Path(pattern="^[A-Za-z0-9._-]{1,120}$")
+
+
+async def _ask(source: str, call: Any) -> Any:
+    try:
+        found = await call
+    except httpx.HTTPError as e:
+        logger.warning("%s request failed: %s", source, e)
+        raise HTTPException(502, f"{source} did not answer as expected")
+    if found is None:
+        raise HTTPException(404, f"no such market on {source}")
+    return found
+
+
+@app.get("/api/markets/{source}/{market_id}")
+async def get_market(source: str = SourceName, market_id: str = MarketId) -> dict[str, Any]:
+    """One market: its rules, what decides the outcome, current quotes, and the result once settled."""
+    return await _ask(source, forecasts.SOURCES[source].fetch_market(market_id))
+
+
+@app.get("/api/markets/{source}/{market_id}/history")
+async def get_history(
+    source: str = SourceName,
+    market_id: str = MarketId,
+    hourly: bool = Query(False, description="each hour of the last 30 days, not the whole life of the market"),
+) -> dict[str, Any]:
+    """Past prices, oldest first, in dollars for a contract that pays $1."""
+    return {"points": await _ask(source, forecasts.SOURCES[source].fetch_history(market_id, hourly))}
+
+
+@app.get("/api/forecasts/scores")
+def get_scores() -> dict[str, Any]:
+    """Each forecaster's Brier score, next to the market's, and calibration."""
+    return forecasts.scores()
 
 
 @app.get("/api/sentiment")

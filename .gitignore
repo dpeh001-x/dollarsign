@@ -43,3 +43,6 @@ node_modules/
 
 # Live signal log (per-machine, not source-controlled)
 quant/signal_log.jsonl
+
+# Forecast journal (per-machine, not source-controlled)
+backend/journal/
