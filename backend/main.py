@@ -3,16 +3,20 @@
 Run locally:
     pip install -r requirements.txt
     cp .env.example .env  # then fill in Reddit credentials
-    uvicorn main:app --reload --port 8000
+    python main.py                # serves the page at http://localhost:8000 and opens it
 """
 import asyncio
 import logging
+import threading
+import webbrowser
+from pathlib import Path as FilePath
 from typing import Any
 
 from dotenv import load_dotenv
 import httpx
 from fastapi import FastAPI, HTTPException, Path, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 
 load_dotenv()
 
@@ -32,15 +36,29 @@ app = FastAPI(title="Oracle Prediction Platform Backend", version="0.1")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    # Only pages on this computer: any other website could otherwise read your estimates.
+    allow_origin_regex=r"http://(localhost|127\.0\.0\.1)(:\d+)?",
     allow_credentials=False,
     allow_methods=["GET"],
     allow_headers=["*"],
 )
 
 
-@app.get("/")
-async def root() -> dict[str, str]:
+WEB = FilePath(__file__).resolve().parent / "web"
+
+
+@app.get("/", include_in_schema=False)
+def page() -> FileResponse:
+    return FileResponse(WEB / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/app.js", include_in_schema=False)
+def page_script() -> FileResponse:
+    return FileResponse(WEB / "app.js", media_type="text/javascript", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/status")
+async def status() -> dict[str, str]:
     return {"status": "ok", "service": "oracle-backend"}
 
 
@@ -207,4 +225,5 @@ async def health() -> dict[str, Any]:
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    threading.Timer(1.5, webbrowser.open, ["http://localhost:8000"]).start()
+    uvicorn.run(app, host="127.0.0.1", port=8000)           # this computer only: the page has no login
