@@ -23,6 +23,7 @@ logging.basicConfig(
 
 import costs  # noqa: E402
 import forecasts  # noqa: E402
+import paper  # noqa: E402
 from adapters import kalshi, polymarket, reddit  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -126,6 +127,12 @@ async def get_cost(
 def get_scores() -> dict[str, Any]:
     """Each forecaster's Brier score, next to the market's, and calibration."""
     return forecasts.scores()
+
+
+@app.get("/api/paper")
+def get_paper() -> dict[str, Any]:
+    """The paper account: limits, open and proposed trades, and whether trading is stopped."""
+    return paper.status()
 
 
 @app.get("/api/sentiment")
