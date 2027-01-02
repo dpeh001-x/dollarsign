@@ -2,9 +2,9 @@
 
 Every screen run appends its signals here. Once a signal's horizon has
 fully elapsed, `score_matured()` fetches what actually happened and marks
-it hit/miss. `calibrate()` then blends the LIVE track record with the
-backtest priors to produce an updated confidence→win-rate map, which the
-forecast engine and EV math consume.
+it hit/miss. `win_rates()` then blends the LIVE track record with the
+back-tested rates into one win rate for up calls and one for down calls,
+which the app and the forecast engine use.
 
 This is the honest version of "an algorithm that improves": the system's
 probability estimates converge toward its measured real-world accuracy
@@ -12,7 +12,7 @@ instead of staying frozen at backtest values.
 
 Files (in quant/journal/):
     signals.csv        one row per (run_date, ticker) signal
-    calibration.json   current conf-band → win-rate map (live-blended)
+    calibration.json   win rates as of the last daily run (a record; nothing reads it)
 """
 from __future__ import annotations
 
@@ -34,27 +34,23 @@ CALIBRATION_JSON = JOURNAL_DIR / "calibration.json"
 HORIZON_TRADING_DAYS = 10
 MATURITY_CALENDAR_DAYS = 16  # ~10 trading days + weekend buffer
 
-# Confidence bands and their backtest-prior win rates (from reliability.py
-# and hypothetical runs). Priors are deliberately conservative and carry a
-# pseudo-count so early live data doesn't whipsaw the calibration.
-BANDS: list[tuple[float, float, str]] = [
-    (0.00, 0.15, "0-15%"),
-    (0.15, 0.30, "15-30%"),
-    (0.30, 0.45, "30-45%"),
-    (0.45, 0.60, "45-60%"),
-    (0.60, 1.01, "60%+"),
-]
-PRIOR_WIN = {"0-15%": 0.52, "15-30%": 0.56, "30-45%": 0.58, "45-60%": 0.60, "60%+": 0.62}
-PRIOR_WEIGHT = 40  # pseudo-trades per band backing the prior
+# How often a call was right, i.e. the price had moved its way 10 sessions later.
+# Measured by replaying the app's models over 23 US and Hong Kong stocks,
+# 2019-2026, on days they had not seen: 23,620 up calls were right 55.8% of the
+# time, 10,758 down calls 48.6%. On any day the same stocks were up 54.0% of
+# the time and down 45.5%, so most of this is the market, not the model.
+#
+# One rate per direction, whatever the confidence: calls made with more of it
+# were not right more often (10 points more: -0.4 points, 95% range -1.4 to
+# +0.6, next to how often the stock rises anyway).
+BACKTEST_WIN = {"long": 0.56, "short": 0.49}
 
-
-def band_of(conf: float) -> str:
-    if conf < BANDS[0][0]:          # garbage/negative conf → LOWEST band, not highest
-        return BANDS[0][2]
-    for lo, hi, name in BANDS:
-        if lo <= conf < hi:
-            return name
-    return BANDS[-1][2]
+# The back-tested rate counts as this many live results. Calls made in the same
+# weeks win or lose together, so a few hundred of them say little: with a weight
+# of 40, a single month of the replay would have moved the up-call rate to
+# anything from 22% to 86%. With 2,000 it stays within 51-61%, and is closer to
+# what the next three months brought.
+PRIOR_WEIGHT = 2000
 
 
 def _load() -> pd.DataFrame:
@@ -165,35 +161,37 @@ def score_matured() -> int:
     return scored
 
 
-def calibrate() -> dict:
-    """Blend live scored results with backtest priors per confidence band.
-    posterior_win = (prior_win*PRIOR_WEIGHT + live_wins) / (PRIOR_WEIGHT + live_n)
-    Writes calibration.json and returns it."""
+def win_rates() -> dict[str, dict]:
+    """For "long" and "short" calls: how often they were right in back-tests,
+    how often live, and the two blended into `win`, the best current estimate.
+    win = (backtest_win*PRIOR_WEIGHT + live_wins) / (PRIOR_WEIGHT + live_n)"""
     df = _load()
     scored = df[df["status"] == "scored"]
-    out = {"updated": datetime.now(timezone.utc).isoformat(), "bands": {}}
-    for lo, hi, name in BANDS:
-        live = scored[(scored["conf"] >= lo) & (scored["conf"] < hi)]
+    out = {}
+    for direction, backtest_win in BACKTEST_WIN.items():
+        live = scored[scored["direction"] == direction]
         live_n = int(len(live))
         live_wins = int(live["hit"].sum()) if live_n else 0
-        post = (PRIOR_WIN[name] * PRIOR_WEIGHT + live_wins) / (PRIOR_WEIGHT + live_n)
-        out["bands"][name] = {
-            "prior_win": PRIOR_WIN[name],
+        out[direction] = {
+            "backtest_win": backtest_win,
             "live_n": live_n,
             "live_win": round(live_wins / live_n, 4) if live_n else None,
-            "posterior_win": round(post, 4),
+            "win": round((backtest_win * PRIOR_WEIGHT + live_wins) / (PRIOR_WEIGHT + live_n), 4),
             "avg_move": round(float(live["outcome_return"].abs().mean()), 5) if live_n else None,
         }
+    return out
+
+
+def calibrate() -> dict:
+    """Write the current win rates to calibration.json, for the record, and return them."""
+    out = {"updated": datetime.now(timezone.utc).isoformat(), "calls": win_rates()}
     CALIBRATION_JSON.write_text(json.dumps(out, indent=2))
     return out
 
 
-def get_calibrated_win(conf: float) -> float:
-    """Current best win-rate estimate for a signal at this confidence."""
-    if CALIBRATION_JSON.exists():
-        cal = json.loads(CALIBRATION_JSON.read_text())
-        return float(cal["bands"][band_of(conf)]["posterior_win"])
-    return PRIOR_WIN[band_of(conf)]
+def get_calibrated_win(direction: str) -> float:
+    """Current best estimate of how often a "long" or "short" call is right."""
+    return win_rates()[direction]["win"]
 
 
 def journal_stats() -> dict:
@@ -213,6 +211,6 @@ if __name__ == "__main__":
     n = score_matured()
     print(f"Scored {n} matured signals")
     cal = calibrate()
-    for name, b in cal["bands"].items():
+    for name, b in cal["calls"].items():
         live = f"{b['live_win']:.0%} on {b['live_n']}" if b["live_n"] else "no live data"
-        print(f"  {name:>7s}: posterior win {b['posterior_win']:.1%}  (prior {b['prior_win']:.0%}, live: {live})")
+        print(f"  {name:>5s}: win {b['win']:.1%}  (back-tests {b['backtest_win']:.0%}, live: {live})")

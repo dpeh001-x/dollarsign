@@ -281,7 +281,29 @@ def test_buy_draws_the_cone_leaning_up():
     assert "Where the price could go: next 30 trading days" in text
     assert RANGE_EXPANDER.format(unit="trading days") not in expander_labels(at)   # shown outright
     assert "the paths lean up" in text and "After 10 trading days" in text
-    assert "right about 62% of the time (in back-tests" in text                   # the prior for 60% confidence
+    assert "up calls were right about 56% of the time (in back-tests; no live results" in text
+
+
+def test_the_win_rate_is_the_same_however_confident_the_buy():
+    """Confident calls were not right more often, so they must not lean the chart further."""
+    tables = []
+    for proba in (0.64, 0.95):
+        with fake_world(make_bars(), proba=proba):
+            text = page_text(load_page())
+        assert '<div class="big-signal">BUY</div>' in text and "right about 56% of the time" in text
+        tables.append(text.split("After 10 trading days")[1].split("</tr>")[0])
+    assert tables[0] == tables[1]
+
+
+def test_live_results_of_up_calls_update_the_win_rate():
+    calls = pd.DataFrame({"run_date": "2026-11-02", "ticker": "TEST", "proba": 0.7, "conf": 0.4, "spot": 100.0,
+                          "horizon_days": 10, "status": "scored", "outcome_return": 0.01, "scored_date": "2026-11-20",
+                          "direction": ["long"] * 1000 + ["short"] * 500, "hit": [1.0] * 800 + [0.0] * 700})
+    with fake_world(make_bars(), proba=0.8):
+        calls.to_csv(signal_log.SIGNALS_CSV, index=False)
+        text = page_text(load_page())
+    # (0.56 * 2000 + 800) / (2000 + 1000); the 500 down calls say nothing about an up call
+    assert "right about 64% of the time (the back-tested rate, updated with 1000 live results)" in text
 
 
 def test_a_lean_down_is_a_hold_and_never_a_sell():
