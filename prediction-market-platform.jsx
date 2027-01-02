@@ -3,7 +3,8 @@ import { useState, useEffect, useCallback } from "react";
 // Shows only what the backend returns. When something is missing it says so;
 // there is no demo data, because made-up numbers here look like advice.
 //
-// Start the backend with: cd backend && uvicorn main:app --port 8000
+// The backend serves it: run ./start-markets.sh and open http://localhost:8000.
+// After changing this file, rebuild it as described in web-build/build.mjs.
 
 const BACKEND_URL = (typeof window !== "undefined" && window.__ORACLE_BACKEND__) || "http://localhost:8000";
 
@@ -302,7 +303,7 @@ export default function PredictionPlatform() {
       {offline ? (
         <main style={{ padding: 20 }}>
           <Notice color={C.red}>
-            Nothing to show: the backend at {BACKEND_URL} did not answer. Start it with <code>cd backend && uvicorn main:app --port 8000</code>, then refresh.
+            Nothing to show: the backend at {BACKEND_URL} did not answer. Start it with <code>./start-markets.sh</code>, then refresh.
           </Notice>
         </main>
       ) : (

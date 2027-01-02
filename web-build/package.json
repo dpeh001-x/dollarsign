@@ -1,0 +1,13 @@
+{
+  "name": "oracle-page",
+  "private": true,
+  "description": "Builds prediction-market-platform.jsx into backend/web/app.js",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  }
+}

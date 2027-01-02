@@ -8,3 +8,5 @@ deploy
 *.desktop
 icon.png
 start.sh
+web-build
+start-markets.sh

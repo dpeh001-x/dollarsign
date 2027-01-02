@@ -1,0 +1,3 @@
+# The built page records a hash of this file, so its line endings must not change.
+prediction-market-platform.jsx text eol=lf
+backend/web/app.js -diff linguist-generated
