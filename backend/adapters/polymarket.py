@@ -12,6 +12,7 @@ logger = logging.getLogger(__name__)
 
 GAMMA_API = "https://gamma-api.polymarket.com"
 DATA_API = "https://data-api.polymarket.com/v2"
+CLOB_API = "https://clob.polymarket.com"
 
 
 def _normalize_category(raw: str | None) -> str:
@@ -178,3 +179,28 @@ async def fetch_history(market_id: str, hourly: bool = False) -> list[dict[str, 
                 break
             params["cursor"] = page["next_cursor"]
     return [{"t": p["timestamp"], "price": float(p["price"]), "bid": None, "ask": None, "volume": None} for p in points]
+
+
+async def fetch_book(market_id: str) -> dict[str, list[tuple[float, float]]] | None:
+    """What can be bought now on each side, cheapest first, or None if there is
+    no such id. "yes" is the first outcome, "no" the second."""
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        m = await _get_market(client, market_id)
+        if m is None:
+            return None
+        tokens = _list(m.get("clobTokenIds"))
+        if not tokens:
+            return {"yes": [], "no": []}
+        resp = await get(client, f"{CLOB_API}/book", params={"token_id": tokens[0]})
+        if resp.status_code == 404:                         # a market that no longer trades has no book
+            return {"yes": [], "no": []}
+        resp.raise_for_status()
+    return normalize_book(resp.json())
+
+
+def normalize_book(book: dict[str, Any]) -> dict[str, list[tuple[float, float]]]:
+    """A bid of 30c for the first outcome can be taken by buying the second at 70c."""
+    return {
+        "yes": sorted((float(o["price"]), float(o["size"])) for o in book.get("asks") or []),
+        "no": sorted((round(1 - float(o["price"]), 4), float(o["size"])) for o in book.get("bids") or []),
+    }
