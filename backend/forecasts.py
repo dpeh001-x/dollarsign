@@ -61,7 +61,7 @@ def _connect() -> sqlite3.Connection:
     db.row_factory = sqlite3.Row
     db.execute(SCHEMA)
     have = {row["name"] for row in db.execute("PRAGMA table_info(forecasts)")}
-    for name, kind in PAPER_COLUMNS.items():
+    for name, kind in {**PAPER_COLUMNS, "settled_at": "TEXT"}.items():
         if name not in have:
             db.execute(f"ALTER TABLE forecasts ADD COLUMN {name} {kind}")
     return db
@@ -120,8 +120,8 @@ async def resolve() -> tuple[int, list[str]]:
             continue
         if value is not None:
             with closing(_connect()) as db, db:
-                db.execute("UPDATE forecasts SET settled_value = ? WHERE source = ? AND market = ?",
-                           (value, row["source"], row["market"]))
+                db.execute("UPDATE forecasts SET settled_value = ?, settled_at = ? WHERE source = ? AND market = ? AND settled_value IS NULL",
+                           (value, datetime.now(timezone.utc).isoformat(), row["source"], row["market"]))
             settled += 1
     return settled, failed
 
