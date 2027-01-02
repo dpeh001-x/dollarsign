@@ -194,7 +194,7 @@ def plot_cone(
     return out_path
 
 
-def forecast_ticker(ticker: str, direction: str, conf: float, days: int = 30) -> tuple[pd.DataFrame, dict, Path]:
+def forecast_ticker(ticker: str, direction: str, days: int = 30) -> tuple[pd.DataFrame, dict, Path]:
     """End-to-end: load data, calibrated win rate, simulate, plot.
     Returns (cone, summary, png_path)."""
     import sys
@@ -218,7 +218,7 @@ def forecast_ticker(ticker: str, direction: str, conf: float, days: int = 30) ->
         daily_vol = 0.012
     day_vols = {n: earnings_day_volatility(df["close"], past, daily_vol)[0] for n in coming}
 
-    win = signal_log.get_calibrated_win(conf) if direction in ("long", "short") else 0.5
+    win = signal_log.get_calibrated_win(direction) if direction in ("long", "short") else 0.5
     cone = simulate_cone(spot, daily_vol, win, direction, days=days, day_vols=day_vols)
     summary = cone_summary(cone, spot)
     png = plot_cone(ticker, df["close"], cone, direction, win)
@@ -230,10 +230,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("ticker")
     parser.add_argument("--direction", default="flat", choices=["long", "short", "flat"])
-    parser.add_argument("--conf", type=float, default=0.0)
     parser.add_argument("--days", type=int, default=30)
     args = parser.parse_args()
-    cone, s, png = forecast_ticker(args.ticker, args.direction, args.conf, args.days)
+    cone, s, png = forecast_ticker(args.ticker, args.direction, args.days)
     print(f"{args.ticker} {args.direction} — median day-{s['day']}: {s['median_pct']:+.1f}%  "
           f"(90% cone: {s['p5_pct']:+.1f}% to {s['p95_pct']:+.1f}%)")
     print(f"chart: {png}")

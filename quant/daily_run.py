@@ -4,7 +4,7 @@ Each run (intended: daily after US market close):
   1. Screen the full universe (fast XGB mode for speed)
   2. Append non-flat signals to the journal
   3. Score any matured signals against what actually happened
-  4. Recalibrate the confidence→win-rate map from the live track record
+  4. Update the win rates of up and down calls from the live track record
   5. Render probability cones for the top leans + an HTML dashboard
 
 Outputs land in quant/reports/ (dashboard.html is always the latest) and
@@ -75,7 +75,7 @@ def main() -> int:
     cone_blocks = []
     for r in top:
         try:
-            cone, summary, png = forecast.forecast_ticker(r.ticker, r.signal, r.confidence)
+            cone, summary, png = forecast.forecast_ticker(r.ticker, r.signal)
             cone_blocks.append((r, summary, png))
             print(f"  cone {r.ticker}: median day-10 {summary['median_pct']:+.1f}% "
                   f"(90%: {summary['p5_pct']:+.1f}% .. {summary['p95_pct']:+.1f}%)")
@@ -86,15 +86,15 @@ def main() -> int:
     rows_html = "".join(
         f"<tr><td>{r.ticker}</td><td class='{r.signal}'>{r.signal.upper()}</td>"
         f"<td>{r.proba*100:.1f}%</td><td>{r.confidence*100:.0f}%</td>"
-        f"<td>{signal_log.get_calibrated_win(r.confidence)*100:.1f}%</td>"
+        f"<td>{cal['calls'][r.signal]['win']*100:.1f}%</td>"
         f"<td>${r.last_close:,.2f}</td><td>{r.asset_class}</td></tr>"
         for r in sorted(non_flat, key=lambda x: x.confidence, reverse=True)[:20]
     )
     cal_html = "".join(
-        f"<tr><td>{name}</td><td>{b['prior_win']*100:.0f}%</td>"
+        f"<tr><td class='{name}'>{name.upper()}</td><td>{b['backtest_win']*100:.0f}%</td>"
         f"<td>{(str(round(b['live_win']*100,1))+'% ('+str(b['live_n'])+')') if b['live_n'] else '—'}</td>"
-        f"<td><b>{b['posterior_win']*100:.1f}%</b></td></tr>"
-        for name, b in cal["bands"].items()
+        f"<td><b>{b['win']*100:.1f}%</b></td></tr>"
+        for name, b in cal["calls"].items()
     )
     cones_html = "".join(
         f"<h3>{r.ticker} — {r.signal.upper()} (conf {r.confidence*100:.0f}%) · "
@@ -119,9 +119,9 @@ not predictions: 90% of simulated futures fall inside the light band IF the cali
 <h2>Journal / self-improvement state</h2>
 <p>Total signals logged: <b>{stats['total_signals']}</b> · scored: <b>{stats['scored']}</b> ·
 live win rate: <b>{(str(round(stats['live_win_rate']*100,1))+'%') if stats['live_win_rate'] is not None else 'accumulating…'}</b></p>
-<table><tr><th>conf band</th><th>backtest prior</th><th>live (n)</th><th>calibrated win</th></tr>{cal_html}</table>
+<table><tr><th>calls</th><th>right in back-tests</th><th>live (n)</th><th>win rate used</th></tr>{cal_html}</table>
 <h2>Top leans today (top 20 by confidence)</h2>
-<table><tr><th>ticker</th><th>lean</th><th>P(up)</th><th>conf</th><th>calibrated win</th><th>price</th><th>class</th></tr>{rows_html}</table>
+<table><tr><th>ticker</th><th>lean</th><th>P(up)</th><th>conf</th><th>win rate used</th><th>price</th><th>class</th></tr>{rows_html}</table>
 <h2>Probability cones</h2>
 {cones_html}
 <p class='muted'>Generated {datetime.now():%Y-%m-%d %H:%M} · runtime {(datetime.now()-t0).seconds}s ·

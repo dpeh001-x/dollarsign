@@ -554,8 +554,9 @@ def gated_signal(
     trades here, trend, analyst consensus. Otherwise HOLD.
 
     A lean down is a HOLD too. Replayed over 23 US and Hong Kong stocks,
-    2019-2026, SELL calls that passed every gate were right 50% of the time
-    after 10 sessions and 44% after 30, and lost money on average.
+    2019-2026, SELL calls that passed every gate were right 53.5% of the time
+    after 10 sessions and 47.5% after 30, and lost money on average over both
+    (0.1% and 1.7%): the falls were smaller than the rises.
     """
     ml_dir = ml_sig.get("signal", "flat")
     conf = ml_sig.get("confidence", 0.0)
@@ -762,7 +763,7 @@ def earnings_note(coming: dict[int, date], known: int, size: float, seen: int) -
 
 
 def render_cone(
-    df: pd.DataFrame, sym: str, signal: str, confidence: float, cur: str, unit: str, any_day: float | None,
+    df: pd.DataFrame, sym: str, signal: str, cur: str, unit: str, any_day: float | None,
 ) -> None:
     """Draw the fan. It leans only when there is a BUY to lean on. `any_day` is
     how often the stock rises over the same stretch without one."""
@@ -795,15 +796,15 @@ def render_cone(
         win = 0.5
         lean = "No lean either way, because there is no BUY signal: this is only how far the price typically moves."
     else:
-        win = signal_log.get_calibrated_win(confidence)
-        scored = signal_log.journal_stats()["scored"]
+        rate = signal_log.win_rates()["long"]
+        win, scored = rate["win"], rate["live_n"]
         source = (
             f"the back-tested rate, updated with {scored} live results" if scored
             else "in back-tests; no live results have been recorded here yet"
         )
         lean = (
-            f"For the first {forecast.EDGE_HORIZON_DAYS} {unit} the paths lean up, because calls this confident "
-            f"were right about {win * 100:.0f}% of the time ({source}). "
+            f"For the first {forecast.EDGE_HORIZON_DAYS} {unit} the paths lean up, because the model's up calls "
+            f"were right about {win * 100:.0f}% of the time ({source}), however confident they were. "
             + (f"The stock rose {any_day * 100:.0f}% of the time anyway. " if any_day is not None else "")
             + "After that there is no lean."
         )
@@ -933,7 +934,7 @@ if edge is not None:
     )
 
 # ─── Probability cone ───
-cone_args = (df, symbol, signal, float(ml_sig.get("confidence", 0.0)), cur, cone_unit, (edge or {}).get("any_day"))
+cone_args = (df, symbol, signal, cur, cone_unit, (edge or {}).get("any_day"))
 try:
     if signal == "BUY":
         st.markdown(f"**Where the price could go: next {CONE_SESSIONS} {cone_unit}**")
@@ -1013,8 +1014,8 @@ else:
 st.caption(
     "BUY appears only when the model is at least 25% confident, its past trades on this symbol went well enough, "
     "the price is not falling hard and analysts do not see downside. Treat it as a filter, not an advantage: "
-    "replayed on 23 US and Hong Kong stocks over 2019–2026, BUY was right 58% of the time after 10 trading days, "
-    "the same as those stocks on any day. There is no SELL, because in that replay SELL calls lost money. "
+    "replayed on 23 US and Hong Kong stocks over 2019–2026, BUY was right 57% of the time after 10 trading days, "
+    "against 58% for the same stocks on any day. There is no SELL, because in that replay SELL calls lost money. "
     "Risk max 1–2% of your account per trade and always place the stop-loss order. Not financial advice. "
     "Past performance does not guarantee future results."
 )
