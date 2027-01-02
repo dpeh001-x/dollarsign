@@ -281,7 +281,7 @@ def test_buy_draws_the_cone_leaning_up():
     assert "Where the price could go: next 30 trading days" in text
     assert RANGE_EXPANDER.format(unit="trading days") not in expander_labels(at)   # shown outright
     assert "the paths lean up" in text and "After 10 trading days" in text
-    assert "up calls were right about 56% of the time (in back-tests; no live results" in text
+    assert "up predictions were right about 56% of the time (in back-tests; no live results" in text
 
 
 def test_the_win_rate_is_the_same_however_confident_the_buy():

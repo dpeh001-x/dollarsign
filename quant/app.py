@@ -501,7 +501,7 @@ def _walk_forward(df: pd.DataFrame, macro_df: pd.DataFrame | None) -> dict:
     positions = wf.positions(df, macro_df=macro_df)
     result = backtest.run(df, positions, fee_bps=1.0, slippage_bps=1.0)
     m = result.metrics
-    # What the page shows: the up calls only, over the sessions the model was
+    # What the page shows: the up predictions only, over the sessions the model was
     # tested on, next to the same stock without the model.
     tested = df.iloc[TRAIN_SESSIONS:]
     ups = positions.reindex(tested.index).fillna(0).clip(lower=0)
@@ -566,7 +566,7 @@ def gated_signal(
     if ml_dir == "short":
         return "HOLD", "hold", (
             "The model leans down, but that is not a reason to sell: "
-            "in testing, its down calls were right less than half of the time"
+            "in testing, its down predictions were right less than half of the time"
         )
 
     if conf < MIN_CONFIDENCE:
@@ -803,7 +803,7 @@ def render_cone(
             else "in back-tests; no live results have been recorded here yet"
         )
         lean = (
-            f"For the first {forecast.EDGE_HORIZON_DAYS} {unit} the paths lean up, because the model's up calls "
+            f"For the first {forecast.EDGE_HORIZON_DAYS} {unit} the paths lean up, because the model's up predictions "
             f"were right about {win * 100:.0f}% of the time ({source}), however confident they were. "
             + (f"The stock rose {any_day * 100:.0f}% of the time anyway. " if any_day is not None else "")
             + "After that there is no lean."

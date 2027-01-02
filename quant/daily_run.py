@@ -4,7 +4,7 @@ Each run (intended: daily after US market close):
   1. Screen the full universe (fast XGB mode for speed)
   2. Append non-flat signals to the journal
   3. Score any matured signals against what actually happened
-  4. Update the win rates of up and down calls from the live track record
+  4. Update the win rates of up and down predictions from the live track record
   5. Render probability cones for the top leans + an HTML dashboard
 
 Outputs land in quant/reports/ (dashboard.html is always the latest) and
@@ -119,7 +119,7 @@ not predictions: 90% of simulated futures fall inside the light band IF the cali
 <h2>Journal / self-improvement state</h2>
 <p>Total signals logged: <b>{stats['total_signals']}</b> · scored: <b>{stats['scored']}</b> ·
 live win rate: <b>{(str(round(stats['live_win_rate']*100,1))+'%') if stats['live_win_rate'] is not None else 'accumulating…'}</b></p>
-<table><tr><th>calls</th><th>right in back-tests</th><th>live (n)</th><th>win rate used</th></tr>{cal_html}</table>
+<table><tr><th>predictions</th><th>right in back-tests</th><th>live (n)</th><th>win rate used</th></tr>{cal_html}</table>
 <h2>Top leans today (top 20 by confidence)</h2>
 <table><tr><th>ticker</th><th>lean</th><th>P(up)</th><th>conf</th><th>win rate used</th><th>price</th><th>class</th></tr>{rows_html}</table>
 <h2>Probability cones</h2>
