@@ -21,6 +21,7 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 
+import costs  # noqa: E402
 import forecasts  # noqa: E402
 from adapters import kalshi, polymarket, reddit  # noqa: E402
 
@@ -102,6 +103,23 @@ async def get_history(
 ) -> dict[str, Any]:
     """Past prices, oldest first, in dollars for a contract that pays $1."""
     return {"points": await _ask(source, forecasts.SOURCES[source].fetch_history(market_id, hourly))}
+
+
+@app.get("/api/markets/{source}/{market_id}/cost")
+async def get_cost(
+    source: str = SourceName,
+    market_id: str = MarketId,
+    side: str = Query("yes", pattern="^(yes|no)$"),
+    stake: float = Query(100, gt=0, le=1_000_000, description="dollars, fees included"),
+) -> dict[str, Any]:
+    """What buying right now would cost, with spread, slippage and fees. Simulation only."""
+    market = await _ask(source, forecasts.SOURCES[source].fetch_market(market_id))
+    book = await _ask(source, forecasts.SOURCES[source].fetch_book(market_id))
+    try:
+        trade = costs.buy(source, market["fees"], book, side, stake) if market["status"] == "open" else None
+    except costs.UnknownFees as e:
+        raise HTTPException(501, str(e))
+    return {"status": market["status"], "middle": costs.middle(book, side), "trade": trade}
 
 
 @app.get("/api/forecasts/scores")

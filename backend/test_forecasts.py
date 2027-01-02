@@ -6,6 +6,7 @@ Run:
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -14,6 +15,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import costs
 import forecasts
 from adapters import kalshi, polymarket, retry
 
@@ -34,7 +36,7 @@ def journal(tmp_path, monkeypatch):
 
 def market(id="M1", event="E1", bid=0.49, ask=0.51, status="open", settled=None):
     return {"id": id, "event": event, "question": "Q", "outcome": "Yes", "rules": "R", "bid": bid, "ask": ask,
-            "status": status, "settledAt": settled}
+            "status": status, "settledAt": settled, "fees": {"type": "quadratic", "multiplier": 1}}
 
 
 def settle(monkeypatch, **values):
@@ -60,6 +62,8 @@ def test_kalshi_rules_sources_and_outcome():
     d = kalshi.normalize_detail(KALSHI, EVENT, SERIES)
     assert d["rules"] == "If A.\n\nUnless B." and d["resolutionSources"][0]["name"] == "BLS"
     assert (d["status"], d["bid"], d["ask"], d["settledAt"]) == ("open", 0.40, 0.44, None)
+    special = {**EVENT, "fee_type_override": "quadratic", "fee_multiplier_override": 0.5}
+    assert kalshi.normalize_detail(KALSHI, special, SERIES)["fees"] == {"type": "quadratic", "multiplier": 0.5}
     done = kalshi.normalize_detail({**KALSHI, "status": "finalized", "settlement_value_dollars": "0.0000"}, EVENT, SERIES)
     assert done["status"] == "settled" and done["settledAt"] == 0.0
     # decided but not final: the result can still be disputed
@@ -149,7 +153,7 @@ def test_only_the_latest_estimate_counts_and_forecasters_are_kept_apart(monkeypa
 
 
 def test_no_comparison_without_a_usable_price(monkeypatch):
-    assert forecasts.log("kalshi", market(bid=0.2, ask=0.6), 0.5, "me") is None
+    assert forecasts.log("kalshi", market(bid=0.2, ask=0.6), 0.5, "me")["crowd"] is None
     settle(monkeypatch, M1=1.0)
     s = forecasts.scores()["me"]
     assert s["brier"] == 0.25 and s["vsMarket"] is None
@@ -174,6 +178,85 @@ def test_void_and_failed_markets(monkeypatch):
     s = forecasts.scores()["me"]
     assert settled == 1 and failed == ["kalshi DOWN: ConnectError"]
     assert (s["void"], s["waiting"], s["markets"], s["brier"]) == (1, 2, 0, None)
+
+
+QUAD = {"type": "quadratic", "multiplier": 1}
+BOOK = {"yes": [(0.50, 100), (0.60, 1000)], "no": [(0.52, 1000)]}
+
+
+def test_published_fee_tables():
+    """100 contracts: Polymarket's own table, and Kalshi's 0.07 x P x (1 - P)."""
+    poly = {"type": "x", "rate": 0.05, "exponent": 1, "takerOnly": True}
+    fee = lambda *a, **k: round(100 * costs.fee_per_contract(*a, **k), 4)
+    assert [round(fee("polymarket", poly, p), 2) for p in (0.10, 0.30, 0.50, 0.70)] == [0.45, 1.05, 1.25, 1.05]
+    assert fee("polymarket", {"type": None}, 0.5) == 0 and fee("polymarket", poly, 0.5, maker=True) == 0
+    assert fee("kalshi", QUAD, 0.5) == 1.75 and fee("kalshi", QUAD, 0.5, maker=True) == 0
+    assert fee("kalshi", {"type": "quadratic_with_maker_fees", "multiplier": 1}, 0.5, maker=True) == 0.4375
+    assert fee("kalshi", {"type": "quadratic", "multiplier": 0.5}, 0.5) == 0.875
+
+
+def test_unknown_fees_are_not_guessed():
+    for source, fees in (("kalshi", {"type": "flat", "multiplier": 1}), ("polymarket", {"type": "new"})):
+        with pytest.raises(costs.UnknownFees):
+            costs.buy(source, fees, BOOK, "yes", 10)
+
+
+def test_buying_walks_up_the_book():
+    t = costs.buy("polymarket", {"type": None}, BOOK, "yes", 110)
+    assert (t["contracts"], t["cost"], t["slippage"], t["filled"]) == (200, 110, 10, True)          # 100 at .50, 100 at .60
+    assert t["breakEven"] == t["averagePrice"] == 0.55
+    thin = costs.buy("polymarket", {"type": None}, BOOK, "yes", 10_000)
+    assert thin["contracts"] == 1100 and not thin["filled"]
+    assert costs.buy("polymarket", {"type": None}, {"yes": [], "no": []}, "yes", 10) is None
+
+
+def test_the_stake_includes_fees():
+    t = costs.buy("kalshi", QUAD, BOOK, "yes", 50)
+    assert t["cost"] <= 50 and t["contracts"] == 96.61 and t["filled"]           # 50c + 1.75c each
+    assert t["breakEven"] == pytest.approx(0.5175, abs=1e-5)
+
+
+def test_books_from_both_sites():
+    k = kalshi.normalize_book({"yes_dollars": [["0.1000", "5"], ["0.4800", "7"]], "no_dollars": [["0.5000", "9"]]})
+    p = polymarket.normalize_book({"bids": [{"price": "0.1", "size": "5"}, {"price": "0.48", "size": "7"}],
+                                   "asks": [{"price": "0.9", "size": "1"}, {"price": "0.5", "size": "9"}]})
+    assert k == {"yes": [(0.5, 9)], "no": [(0.52, 7), (0.9, 5)]} and p == {"yes": [(0.5, 9), (0.9, 1)], "no": [(0.52, 7), (0.9, 5)]}
+    assert costs.middle(k, "yes") == 0.49 and costs.middle(k, "no") == 0.51
+
+
+def test_no_paper_trade_when_costs_eat_the_advantage():
+    """51% beats the 50c price, but not the 51.75c it costs with the fee."""
+    assert forecasts.paper_trade("kalshi", market(), BOOK, 0.51) is None
+    yes, no = forecasts.paper_trade("kalshi", market(), BOOK, 0.55), forecasts.paper_trade("kalshi", market(), BOOK, 0.30)
+    assert yes["side"] == "yes" and yes["contracts"] == 100                      # stops before the 60c level
+    assert no["side"] == "no" and no["cost"] <= 100
+
+
+def test_paper_profit_after_costs(monkeypatch):
+    fee_free = {**market("A"), "fees": {"type": None}}
+    forecasts.log("polymarket", fee_free, 0.55, "me", book=BOOK)                 # 100 yes at 50c
+    forecasts.log("polymarket", {**fee_free, "id": "B"}, 0.55, "me", book=BOOK)
+    forecasts.log("polymarket", {**fee_free, "id": "C"}, 0.49, "me", book=BOOK)  # no trade
+
+    async def fetch(market_id):
+        return market(market_id, settled={"A": 1.0, "B": 0.5, "C": 0.0}[market_id])
+    monkeypatch.setattr(polymarket, "fetch_market", fetch)
+    asyncio.run(forecasts.resolve())
+    p = forecasts.scores()["me"]["paper"]
+    assert (p["trades"], p["staked"], p["profit"], p["return"], p["fees"]) == (2, 100, 50, 0.5, 0)
+    assert p["spread"] == 2.0                                                    # 1c from the middle on 200 contracts
+
+
+def test_a_journal_from_before_paper_trades_still_works(monkeypatch):
+    forecasts.DB.parent.mkdir()
+    old = sqlite3.connect(forecasts.DB)
+    old.execute(forecasts.SCHEMA)
+    old.execute("INSERT INTO forecasts (made_at, forecaster, source, market, event, question, rules, probability, crowd, settled_value) "
+                "VALUES ('t','me','kalshi','OLD','E0','Q','R',0.8,0.6,1.0)")
+    old.commit(); old.close()
+    forecasts.log("kalshi", market(), 0.55, "me", book=BOOK)
+    s = forecasts.scores()["me"]
+    assert s["markets"] == 1 and s["waiting"] == 1 and s["paper"] is None
 
 
 def test_api(monkeypatch):

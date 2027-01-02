@@ -205,6 +205,9 @@ async def fetch_market(market_id: str) -> dict[str, Any] | None:
 def normalize_detail(m: dict[str, Any], event: dict[str, Any], series: dict[str, Any]) -> dict[str, Any]:
     status = _STATUS.get(m.get("status") or "", "closed")
     value = m.get("settlement_value_dollars")
+    fees = {"type": series.get("fee_type"), "multiplier": series.get("fee_multiplier")}
+    if event.get("fee_type_override"):                      # one event can be priced differently from its series
+        fees = {"type": event["fee_type_override"], "multiplier": event.get("fee_multiplier_override")}
     sources = event.get("settlement_sources") or series.get("settlement_sources") or []
     return {
         "id": m["ticker"],
@@ -224,7 +227,7 @@ def normalize_detail(m: dict[str, Any], event: dict[str, Any], series: dict[str,
         "ask": _price(m.get("yes_ask_dollars")),
         "last": _price(m.get("last_price_dollars")),
         "settledAt": float(value) if status == "settled" and value not in (None, "") else None,
-        "fees": {"type": series.get("fee_type"), "multiplier": series.get("fee_multiplier")},
+        "fees": fees,
     }
 
 
@@ -276,3 +279,21 @@ def normalize_history(candles: list[dict[str, Any]]) -> list[dict[str, Any]]:
         }
         for c in candles
     ]
+
+
+async def fetch_book(market_id: str) -> dict[str, list[tuple[float, float]]] | None:
+    """What can be bought now on each side, cheapest first, or None if there is no such ticker."""
+    async with httpx.AsyncClient(base_url=KALSHI_API, timeout=30.0) as client:
+        resp = await get(client, f"/markets/{market_id}/orderbook")
+    if resp.status_code == 404:
+        return None
+    resp.raise_for_status()
+    return normalize_book(resp.json().get("orderbook_fp") or {})
+
+
+def normalize_book(book: dict[str, Any]) -> dict[str, list[tuple[float, float]]]:
+    """Kalshi lists only bids. Someone bidding 30c for No is offering Yes at 70c."""
+    def offers(bids: list[list[str]] | None) -> list[tuple[float, float]]:
+        return sorted((round(1 - float(price), 4), float(size)) for price, size in bids or [])
+
+    return {"yes": offers(book.get("no_dollars")), "no": offers(book.get("yes_dollars"))}
